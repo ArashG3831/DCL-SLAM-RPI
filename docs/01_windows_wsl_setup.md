@@ -1,50 +1,56 @@
-# نصب ویندوز و WSL
+# آماده‌سازی Windows و WSL
 
-## نصب Ubuntu
+## نصب Ubuntu 24.04
 
-در PowerShell دستور زیر را اجرا کنید. اگر ویندوز درخواست راه‌اندازی مجدد کرد، پس از آن Ubuntu را باز کنید و حساب لینوکس را بسازید.
+از PowerShell، نصب Ubuntu را شروع کنید. اگر ویندوز درخواست راه‌اندازی مجدد کرد، پس از آن Ubuntu را از منوی Start باز کنید. در اولین اجرا نام کاربری و گذرواژه لینوکس را انتخاب کنید.
 
 ~~~powershell
 wsl --install -d Ubuntu-24.04
-wsl -l -v
 ~~~
 
-اگر دریافت از فروشگاه ممکن نبود، `wsl --install --web-download -d Ubuntu-24.04` را امتحان کنید. اگر ستون `VERSION` مقدار ۱ را نشان داد، با `wsl --set-version Ubuntu-24.04 2` توزیع را به WSL 2 منتقل کنید. [راهنمای نصب Ubuntu در WSL](https://documentation.ubuntu.com/wsl/stable/howto/install-ubuntu-wsl2/)
+پس از ساخت حساب، در PowerShell با `wsl -l -v` بررسی کنید که مقابل Ubuntu در ستون `VERSION` عدد ۲ نوشته شده باشد. برای تبدیل نسخه ۱ از `wsl --set-version Ubuntu-24.04 2` استفاده کنید. اگر نصب از فروشگاه انجام نشد، دستور `wsl --install --web-download -d Ubuntu-24.04` را اجرا کنید. اگر بسته رسمی Ubuntu مخصوص WSL را به‌صورت فایل `.wsl` دریافت کرده‌اید، در PowerShell با `wsl --install --from-file .\Ubuntu-24.04.wsl` آن را نصب کنید. [راهنمای Ubuntu برای WSL](https://documentation.ubuntu.com/wsl/stable/howto/install-ubuntu-wsl2/)
 
-اگر فایل رسمی توزیع را جداگانه دریافت کرده‌اید، آن را با پسوند `.wsl` ذخیره کنید و در PowerShell با `wsl --install --from-file .\Ubuntu-24.04.wsl` نصب کنید.
+## نصب ابزارهای پروژه
 
-## نصب ابزارهای سامانه
-
-در Ubuntu وارد پوشه‌ای شوید که فایل‌های پروژه را در آن از حالت فشرده خارج کرده‌اید. اگر پوشه روی میز کار ویندوز است، از مسیر `/mnt/c/Users/<WindowsUser>/Desktop/<Folder>` به آن دسترسی دارید. سپس این دستورها را اجرا کنید.
+فایل‌های پروژه را در ویندوز از حالت فشرده خارج کنید. در Ubuntu به همان پوشه بروید و نصب را شروع کنید. اگر فایل‌ها روی میز کار ویندوز هستند، مسیر پوشه از `/mnt/c/Users/<WindowsUser>/Desktop/` شروع می‌شود.
 
 ~~~bash
 bash WSL/install_bundle_files.sh
 source ~/.bashrc
+~~~
+
+اسکریپت ابزارها و فایل‌های مورد نیاز نمایش و ویدئو را در پوشه کاربر لینوکس قرار می‌دهد. اسکریپت فایل `~/.ssh/config` و پوشه کد رابط‌های ROS را در صورت وجود حفظ می‌کند.
+
+برای نصب ROS 2 Jazzy، CycloneDDS، ابزارهای ساخت و پل Zenoh، یکی از دو روش زیر را انتخاب کنید.
+
+**اینترنت مستقیم.** در Ubuntu این دستور را اجرا کنید.
+
+~~~bash
+ROBOT_HANDOFF_PROXY=0 bash ~/install_robot_handoff_dependencies.sh
+~~~
+
+**اینترنت از طریق پراکسی.** v2rayN را در ویندوز روی درگاه `30808` تنظیم کنید. اگر WSL در حالت NAT کار می‌کند، در v2rayN دسترسی از شبکه محلی را فعال کنید تا WSL بتواند به پراکسی ویندوز وصل شود. [تنظیمات v2rayN](../Windows/v2rayN-settings.txt)
+
+~~~bash
 bash ~/install_robot_handoff_dependencies.sh
 ~~~
 
-اگر WSL مستقیم به اینترنت دسترسی دارد، نصب را با `ROBOT_HANDOFF_PROXY=0 bash ~/install_robot_handoff_dependencies.sh` انجام دهید. برای استفاده از پراکسی، درگاه v2rayN را در ویندوز روی `30808` بگذارید. در Ubuntu با `proxy_on` پراکسی را فعال کنید و با `proxy_test` اتصال را بررسی کنید. در حالت NAT، v2rayN باید اتصال WSL از طریق نشانی ویندوز را بپذیرد. [تنظیمات v2rayN](../Windows/v2rayN-settings.txt)
+## اتصال SSH
 
-اسکریپت اول فرمان‌ها را در پوشه کاربر WSL قرار می‌دهد، فایل‌های پشتیبان نمایش و ویدئو را کپی می‌کند و کد رابط‌های ROS را به `~/robot_physical_interfaces_compat/src` منتقل می‌کند. اگر `~/.ssh/config` یا پوشه بسته‌ها از قبل وجود داشته باشد، همان نسخه را نگه می‌دارد. اسکریپت دوم ROS 2 Jazzy، CycloneDDS، ابزارهای ساخت، بسته‌های Python و پل Zenoh 1.10.0 را نصب می‌کند و بسته رابط‌های ROS را می‌سازد.
+اگر فایل `~/.ssh/config` از قبل وجود نداشت، نصب‌کننده آن را از روی قالب می‌سازد. اگر فایل را از قبل داشتید، بخش‌های `robot1` و `robot2` را از قالب به آن اضافه کنید. در هر بخش، مقدار `HostName` باید نشانی برد و مقدار `User` باید نام حسابی باشد که روی برد به آن دسترسی دارید. [قالب SSH](../WSL/config_templates/ssh_config.example)
 
-## دسترسی SSH
-
-در `~/.ssh/config` برای هر ربات یک بخش `Host` تعریف کنید. اگر فایل از قبل وجود دارد، بخش‌های ربات‌ها را از قالب به آن اضافه کنید. در هر بخش، نام کاربری واقعی روی برد را در مقابل `User` بنویسید. [قالب SSH](../WSL/config_templates/ssh_config.example)
-
-در Ubuntu برای هر ربات یک کلید بسازید و کلید عمومی آن را ثبت کنید. اگر ورود با گذرواژه غیرفعال است، مسئول برد باید فایل `.pub` را به حساب مناسب اضافه کند.
+برای هر بردی که استفاده می‌کنید، یک کلید بسازید و کلید عمومی را روی حساب همان برد ثبت کنید. نمونه زیر برای ربات ۲ است. برای ربات ۱، در نام فایل کلید و در مقصد اتصال از `robot1` استفاده کنید. اگر ورود با گذرواژه روی برد غیرفعال است، فایل عمومی `.pub` را برای ثبت به مسئول برد بدهید.
 
 ~~~bash
-ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_robot1
 ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_robot2
-ssh-copy-id -i ~/.ssh/id_ed25519_robot1.pub robot1
 ssh-copy-id -i ~/.ssh/id_ed25519_robot2.pub robot2
-ssh -o BatchMode=yes robot1 hostname
-ssh -o BatchMode=yes robot2 hostname
 ~~~
 
-اگر برای کلیدها گذرواژه گذاشته‌اید، پیش از اجرای ابزارها در همان ترمینال WSL، `ssh-agent` را راه بیندازید و کلیدها را اضافه کنید.
+اگر کلید را با گذرواژه ساخته‌اید، پیش از بررسی اتصال، آن را در ترمینالی که فرمان کنترل ربات را از آن اجرا می‌کنید به `ssh-agent` اضافه کنید.
 
 ~~~bash
 eval "$(ssh-agent -s)"
-ssh-add ~/.ssh/id_ed25519_robot1 ~/.ssh/id_ed25519_robot2
+ssh-add ~/.ssh/id_ed25519_robot2
 ~~~
+
+در پایان، `ssh -o BatchMode=yes robot2 hostname` را اجرا کنید. اگر نام میزبان چاپ شد، ابزارهای WSL می‌توانند بدون درخواست گذرواژه به برد وصل شوند.
