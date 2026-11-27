@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ "$${ROBOT_HANDOFF_PROXY:-1}" == 1 ]]; then
+if [[ "${ROBOT_HANDOFF_PROXY:-1}" == 1 ]]; then
   source "$HOME/.v2ray-wsl-proxy.sh"
   proxy_on
   trap proxy_off EXIT
