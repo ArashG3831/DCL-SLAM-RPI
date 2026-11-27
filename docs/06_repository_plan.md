@@ -1,10 +1,10 @@
 # نصب نرم‌افزار روی برد ربات ۲
 
-## سیستم‌عامل و حساب کاربر
+## سیستم‌عامل و نام کاربری
 
-نرم‌افزار ربات ۲ روی Raspberry Pi با Debian Trixie ۶۴ بیتی و ROS 2 Jazzy ساخته شده است. اگر برد از قبل آماده است، با `cat /etc/os-release` و `uname -m` نسخه سیستم‌عامل و معماری را بررسی کنید. برای برد تازه، ابتدا تصویر ۶۴ بیتی سازگار با مدل برد را نصب کنید. پیش از اجرای مراحل بعد، Jazzy را در `/opt/ros/jazzy` نصب کنید. راهنمای رسمی ROS برای Ubuntu 24.04 هم روش نصب بسته‌ها را توضیح می‌دهد. اجرای پروژه روی آن سیستم‌عامل بررسی نشده است. [تصویر سیستم‌عامل Raspberry Pi](https://www.raspberrypi.com/software/) · [راهنمای ROS 2 Jazzy برای Raspberry Pi](https://docs.ros.org/en/jazzy/How-To-Guides/Installing-on-Raspberry-Pi.html)
+نرم‌افزار ربات ۲ روی Raspberry Pi با Debian Trixie ۶۴ بیتی و ROS 2 Jazzy ساخته شده است. اگر برد از قبل آماده است، با `cat /etc/os-release` و `uname -m` نسخه سیستم‌عامل و معماری را بررسی کنید. برای برد تازه، نسخه ۶۴ بیتی سیستم‌عامل سازگار با مدل Raspberry Pi را نصب کنید. پیش از اجرای مراحل بعد، Jazzy را در `/opt/ros/jazzy` نصب کنید. راهنمای رسمی ROS برای Ubuntu 24.04 هم روش نصب بسته‌ها را توضیح می‌دهد. اجرای پروژه روی آن سیستم‌عامل بررسی نشده است. [تصویر سیستم‌عامل Raspberry Pi](https://www.raspberrypi.com/software/) · [راهنمای ROS 2 Jazzy برای Raspberry Pi](https://docs.ros.org/en/jazzy/How-To-Guides/Installing-on-Raspberry-Pi.html)
 
-فرمان‌های این صفحه را با حسابی اجرا کنید که پوشه کاربر آن `/home/robot1` است. راه‌انداز ربات ۲ و بعضی از تنظیمات ناوبری از همین مسیر استفاده می‌کنند. در `~/.ssh/config` سمت WSL، نام آن حساب را در مقابل `User` در بخش `Host robot2` قرار دهید.
+فرمان‌های این صفحه را با حسابی اجرا کنید که پوشه کاربر آن `/home/robot1` است. راه‌انداز ربات ۲ و بعضی از تنظیمات ناوبری از همین مسیر استفاده می‌کنند. در WSL فایل `~/.ssh/config` را باز کنید و در بخش `Host robot2`، نام کاربری برد را در مقابل `User` بنویسید.
 
 ## نصب وابستگی‌ها
 
@@ -19,7 +19,7 @@ sudo apt install build-essential cmake pkg-config curl unzip python3-venv \
   libsqlite3-dev libzmq3-dev libyaml-cpp-dev libgraphicsmagick++1-dev liblgpio-dev
 ~~~
 
-نصب Jazzy روی برد باید Fast DDS، بسته‌های پیام و تبدیل مختصات، کتابخانه‌های RViz مورد نیاز ساخت SLAM Toolbox، `rosbag2_py` و افزونه ذخیره‌سازی SQLite را داشته باشد. اگر rosdep بسته‌های Jazzy را برای سیستم‌عامل برد پیدا می‌کند، پس از راه‌اندازی اولیه آن با `sudo rosdep init` و `rosdep update`، فرمان ساخت بخش بعد را با پیشوند `ROBOT2_INSTALL_ROSDEP=1` اجرا کنید. بسته‌های ROS که rosdep روی Trixie پیدا نمی‌کند باید در نصب پایه Jazzy فراهم شوند.
+نصب Jazzy روی برد باید Fast DDS، بسته‌های پیام و تبدیل مختصات، کتابخانه‌های RViz مورد نیاز ساخت SLAM Toolbox، `rosbag2_py` و افزونه ذخیره‌سازی SQLite را داشته باشد. اگر `rosdep` بسته‌های Jazzy را برای سیستم‌عامل برد پیدا می‌کند، ابتدا `sudo rosdep init` و `rosdep update` را اجرا کنید. سپس فرمان ساخت را با پیشوند `ROBOT2_INSTALL_ROSDEP=1` اجرا کنید. روی Trixie، بسته‌های ROS که `rosdep` پیدا نمی‌کند باید از قبل در Jazzy نصب شده باشند.
 
 ## ساخت نرم‌افزار ربات
 
@@ -33,7 +33,7 @@ bash Robot2/prepare_pi.sh
 
 ## بررسی پیش از اجرا
 
-فرمان‌های زیر را روی برد اجرا کنید. سه فرمان `ros2 pkg prefix` باید مسیر نصب بسته‌ها را به‌ترتیب در `webots_ws`، `ros2_ws` و `nav2_ws` نشان دهند. خط آخر دستگاه‌های GPIO و درگاه سریال حسگر را فهرست می‌کند. حساب اجرا باید به هر دو دسترسی داشته باشد.
+فرمان‌های زیر را روی برد اجرا کنید. سه فرمان `ros2 pkg prefix` باید مسیر نصب بسته‌ها را به‌ترتیب در `webots_ws`، `ros2_ws` و `nav2_ws` نشان دهند. فرمان آخر دستگاه‌های GPIO و پورت سریال حسگر را نشان می‌دهد. بررسی کنید کاربر روی برد به هر دو دسترسی دارد.
 
 ~~~bash
 source /opt/ros/jazzy/setup.bash
@@ -52,7 +52,7 @@ ros2 pkg prefix nav2_smac_planner
 ls -l /dev/gpiochip* /dev/serial/by-id/
 ~~~
 
-پس از بررسی جهت چرخ‌ها و نصب حسگر، یک اجرای کوتاه انجام دهید. دریافت اسکن را روی برد و نمایش نقشه را در مرورگر بررسی کنید. در پایان فرمان توقف را اجرا کنید و مطمئن شوید ربات ایستاده است. [بررسی سخت‌افزار](05_hardware_and_calibration.md) · [شروع و توقف ربات ۲](03_robot2_runtime.md)
+پس از بررسی جهت چرخ‌ها و نصب حسگر، یک اجرای کوتاه انجام دهید. روی برد بررسی کنید اسکن دریافت می‌شود و در مرورگر ببینید نقشه ظاهر می‌شود. در پایان فرمان توقف را اجرا کنید و مطمئن شوید ربات ایستاده است. [بررسی سخت‌افزار](05_hardware_and_calibration.md) · [شروع و توقف ربات ۲](03_robot2_runtime.md)
 
 ## اعمال تغییرات
 
