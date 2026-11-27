@@ -4,13 +4,13 @@
 
 ## اجرای برنامه
 
-در WSL فرمان <span dir="ltr">`~/robot_pair_view`</span> را اجرا کنید. صفحه را در مرورگر باز کنید. اتصال SSH را در ترمینال دوم بررسی کنید. فضای حرکت ربات را خالی کنید. سپس در همان ترمینال <span dir="ltr">`~/robot2_visual`</span> را اجرا کنید.
+در WSL فرمان <span dir="ltr">`~/robot_pair_view`</span> را اجرا کنید. در مرورگر ویندوز <span dir="ltr">`http://localhost:8090/`</span> را باز کنید. اتصال SSH را در ترمینال دوم بررسی کنید. فضای حرکت ربات را خالی کنید. سپس در همان ترمینال <span dir="ltr">`~/robot2_visual`</span> را اجرا کنید.
 
-ربات در آغاز کاوش یک فرمان چرخش کوتاه می‌گیرد. اجرا حداکثر ۳۰ دقیقه طول می‌کشد. برای توقف زودتر، از ترمینالی جدا <span dir="ltr">`~/robot2_stop`</span> را اجرا کنید.
+برنامه برای شروع کاوش فرمان یک چرخش کوتاه را می‌فرستد. اجرا حداکثر ۳۰ دقیقه طول می‌کشد. برای توقف زودتر، از ترمینالی جدا <span dir="ltr">`~/robot2_stop`</span> را اجرا کنید.
 
 ## فایل‌های اجرا
 
-هر اجرا پوشه‌ای جدا در <span dir="ltr">`~/robot2_frontier_exploration_results`</span> روی برد دارد. فایل‌های ضبط در <span dir="ltr">`raw/rosbag`</span> هستند. اگر ذخیره نقشه موفق باشد، آن را در <span dir="ltr">`map/final_local_map`</span> پیدا می‌کنید.
+هر اجرا پوشه‌ای جدا در <span dir="ltr">`~/robot2_frontier_exploration_results`</span> روی برد دارد. داده‌های ضبط‌شده در <span dir="ltr">`raw/rosbag`</span> هستند. نقشه نهایی در پوشه <span dir="ltr">`map`</span> با پیشوند <span dir="ltr">`final_local_map`</span> ذخیره می‌شود. اگر فایل نقشه ایجاد نشد، بخش خطاها را ببینید.
 
 ## خطاها
 

@@ -16,7 +16,7 @@ wsl --install -d Ubuntu-24.04
 
 بعد از ساخت حساب، در PowerShell فرمان <span dir="ltr">`wsl -l -v`</span> را اجرا کنید. اگر ستون <span dir="ltr">`VERSION`</span> برای Ubuntu عدد ۱ را نشان می‌دهد، فرمان <span dir="ltr">`wsl --set-version Ubuntu-24.04 2`</span> را اجرا کنید.
 
-اگر دانلود از Microsoft Store انجام نشد، از <span dir="ltr">`wsl --install --web-download -d Ubuntu-24.04`</span> استفاده کنید. اگر فایل رسمی <span dir="ltr">`.wsl`</span> را دانلود کرده‌اید، آن را با <span dir="ltr">`wsl --install --from-file .\Ubuntu-24.04.wsl`</span> نصب کنید. [راهنمای Ubuntu برای WSL](https://documentation.ubuntu.com/wsl/stable/howto/install-ubuntu-wsl2/)
+اگر دانلود از Microsoft Store انجام نشد، از <span dir="ltr">`wsl --install --web-download -d Ubuntu-24.04`</span> استفاده کنید. اگر بسته رسمی <span dir="ltr">`.wsl`</span> را دانلود کرده‌اید، در PowerShell به پوشه دانلود بروید. فرمان <span dir="ltr">`wsl --install --from-file .\Ubuntu-24.04.wsl`</span> را با نام فایل دانلودشده اجرا کنید. [راهنمای Ubuntu برای WSL](https://documentation.ubuntu.com/wsl/latest/guides/install-ubuntu-wsl2/)
 
 ## نصب ابزارها
 
@@ -57,7 +57,7 @@ bash ~/install_robot_handoff_dependencies.sh
 
 ## اتصال SSH
 
-اگر <span dir="ltr">`~/.ssh/config`</span> را از قبل داشتید، بخش‌های <span dir="ltr">`robot1`</span> و <span dir="ltr">`robot2`</span> را از قالب به آن اضافه کنید. <span dir="ltr">`HostName`</span> باید IP برد باشد. در <span dir="ltr">`User`</span> نام کاربری روی برد را بنویسید. [قالب SSH](../WSL/config_templates/ssh_config.example)
+فایل <span dir="ltr">`~/.ssh/config`</span> را باز کنید. اگر بخش <span dir="ltr">`robot1`</span> یا <span dir="ltr">`robot2`</span> در فایل نیست، آن را از قالب اضافه کنید. در <span dir="ltr">`HostName`</span>، IP برد را بنویسید. در <span dir="ltr">`User`</span>، نام کاربری روی برد را وارد کنید. [قالب SSH](../WSL/config_templates/ssh_config.example)
 
 برای هر ربات یک کلید SSH بسازید. نمونه زیر برای ربات ۲ است. برای ربات ۱، <span dir="ltr">`robot2`</span> را در نام کلید و مقصد اتصال با <span dir="ltr">`robot1`</span> عوض کنید. اگر برد ورود با رمز را قبول نمی‌کند، فایل <span dir="ltr">`.pub`</span> را برای ثبت به مسئول برد بدهید.
 

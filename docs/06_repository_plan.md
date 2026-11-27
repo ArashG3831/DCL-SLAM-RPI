@@ -41,11 +41,11 @@ bash Robot2/prepare_pi.sh
 
 </div>
 
-اسکریپت تنظیمات برد را کپی می‌کند. اگر Zenoh نصب نباشد، نسخه 1.10.0 را می‌گیرد. ترتیب ساخت <span dir="ltr">`ros2_ws`</span>، سپس <span dir="ltr">`nav2_ws`</span> و بعد <span dir="ltr">`webots_ws`</span> است. کتابخانه <span dir="ltr">`liblgpio.so.1`</span> همان نسخه ARM64 برد ربات ۲ است. [اسکریپت ساخت](../Robot2/prepare_pi.sh) · [نسخه Zenoh](https://github.com/eclipse-zenoh/zenoh-plugin-ros2dds/releases/tag/1.10.0) · [مشخصات کتابخانه GPIO](../Robot2/.local/lib/lgpio_diag_20261006_final/ORIGIN.md)
+اسکریپت تنظیمات برد را کپی می‌کند. اگر Zenoh نصب نباشد، نسخه 1.10.0 را می‌گیرد. اسکریپت ابتدا <span dir="ltr">`ros2_ws`</span> را می‌سازد. سپس <span dir="ltr">`nav2_ws`</span> و <span dir="ltr">`webots_ws`</span> را به همین ترتیب می‌سازد. کتابخانه <span dir="ltr">`liblgpio.so.1`</span> همان نسخه ARM64 برد ربات ۲ است. [اسکریپت ساخت](../Robot2/prepare_pi.sh) · [نسخه Zenoh](https://github.com/eclipse-zenoh/zenoh-plugin-ros2dds/releases/tag/1.10.0) · [مشخصات کتابخانه GPIO](../Robot2/.local/lib/lgpio_diag_20261006_final/ORIGIN.md)
 
 ## بررسی نصب
 
-فرمان‌های زیر را روی برد اجرا کنید. مسیر بسته‌ها باید به‌ترتیب زیر پوشه‌های <span dir="ltr">`webots_ws`</span>، <span dir="ltr">`ros2_ws`</span> و <span dir="ltr">`nav2_ws`</span> باشد. کاربر برد باید به GPIO و پورت سریال حسگر دسترسی داشته باشد.
+فرمان‌های زیر را روی برد اجرا کنید. فرمان‌های <span dir="ltr">`ros2 pkg prefix`</span> باید به‌ترتیب مسیرهایی زیر <span dir="ltr">`webots_ws`</span>، <span dir="ltr">`ros2_ws`</span> و <span dir="ltr">`nav2_ws`</span> نشان دهند. کاربر برد باید به GPIO و پورت سریال حسگر دسترسی داشته باشد.
 
 <div dir="ltr">
 

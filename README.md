@@ -45,12 +45,21 @@ ROBOT_HANDOFF_PROXY=0 bash ~/install_robot_handoff_dependencies.sh
 
 در یک ترمینال WSL، <span dir="ltr">`~/robot_pair_view`</span> را اجرا کنید. در مرورگر ویندوز <span dir="ltr">`http://localhost:8090/`</span> را باز کنید. اگر ویندوز مجوز شبکه خواست، آن را تأیید کنید.
 
-فرمان اول را در ترمینالی جدا اجرا کنید. اگر نام برد چاپ شد، اتصال SSH برقرار است. فضای حرکت ربات را خالی کنید. سپس فرمان دوم را اجرا کنید.
+اتصال SSH را در یک ترمینال دیگر بررسی کنید.
 
 <div dir="ltr">
 
 ~~~bash
 ssh -o BatchMode=yes robot2 hostname
+~~~
+
+</div>
+
+اگر نام برد چاپ شد، اتصال برقرار است. فضای حرکت ربات را خالی کنید. سپس فرمان زیر را در همان ترمینال اجرا کنید.
+
+<div dir="ltr">
+
+~~~bash
 ~/robot2_visual
 ~~~
 
