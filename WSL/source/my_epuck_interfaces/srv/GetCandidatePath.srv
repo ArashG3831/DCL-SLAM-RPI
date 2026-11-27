@@ -1,0 +1,10 @@
+uint64 candidate_generation_id
+builtin_interfaces/Time batch_stamp
+uint64 frontier_id
+---
+bool success
+string reason
+uint64 candidate_generation_id
+builtin_interfaces/Time batch_stamp
+uint64 frontier_id
+nav_msgs/Path path

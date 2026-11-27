@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Translate WSL file paths before delegating to the configured Windows ffmpeg."""
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+def win_path(path):
+    result = subprocess.run(["wslpath", "-w", path], capture_output=True,
+                            text=True, check=False)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"wslpath failed for {path}")
+    return result.stdout.strip().replace("\\", "/")
+
+def main():
+    executable = os.environ.get("ROBOT_PAIR_FFMPEG_EXE")
+    if not executable:
+        print("ROBOT_PAIR_FFMPEG_EXE is unset", file=sys.stderr)
+        return 127
+    args = list(sys.argv[1:])
+    manifest_to_remove = None
+    try:
+        concat_mode = any(args[i] == "-f" and i + 1 < len(args)
+                          and args[i + 1] == "concat"
+                          for i in range(len(args)))
+        if concat_mode:
+            for index, value in enumerate(args[:-1]):
+                if value != "-i":
+                    continue
+                source_manifest = Path(args[index + 1])
+                if not source_manifest.is_file():
+                    raise RuntimeError(f"concat manifest is missing: {source_manifest}")
+                rewritten = []
+                for line in source_manifest.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("file '") and line.endswith("'"):
+                        source = line[6:-1]
+                        rewritten.append(f"file '{win_path(source)}'")
+                    else:
+                        rewritten.append(line)
+                fd, temp_name = tempfile.mkstemp(
+                    prefix="robot_pair_concat_", suffix=".txt",
+                    dir=os.environ.get("TMPDIR"))
+                os.close(fd)
+                manifest_to_remove = Path(temp_name)
+                manifest_to_remove.write_text(
+                    "\n".join(rewritten) + "\n", encoding="utf-8")
+                args[index + 1] = win_path(str(manifest_to_remove))
+                break
+        for index, value in enumerate(args):
+            if value.startswith("/"):
+                args[index] = win_path(value)
+        completed = subprocess.run(
+            [executable, *args],
+            stdin=sys.stdin.buffer, stdout=sys.stdout.buffer,
+            stderr=sys.stderr.buffer, check=False)
+        return completed.returncode
+    except Exception as exc:
+        print(f"ffmpeg WSL path wrapper: {exc}", file=sys.stderr)
+        return 127
+    finally:
+        if manifest_to_remove is not None:
+            manifest_to_remove.unlink(missing_ok=True)
+
+if __name__ == "__main__":
+    raise SystemExit(main())

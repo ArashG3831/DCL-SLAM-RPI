@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Authenticate both robots to the AUT captive portal without storing credentials."""
+from __future__ import annotations
+
+import getpass
+import json
+import shlex
+import subprocess
+import sys
+
+REMOTE_CODE = r'''import json, sys, urllib.error, urllib.parse, urllib.request, http.cookiejar
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
+PORTAL = "https://internet.aut.ac.ir/"
+CHECKS = ("https://example.com/", "http://neverssl.com/")
+class LoginForm(HTMLParser):
+    def __init__(self):
+        super().__init__(); self.action = None; self.hidden = {}; self.in_form = False
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "form" and (a.get("name") == "login" or a.get("action", "").endswith("/login")):
+            self.in_form = True; self.action = urljoin(PORTAL, a.get("action", ""))
+        elif tag == "input" and self.in_form and a.get("type", "").lower() == "hidden" and a.get("name"):
+            self.hidden[a["name"]] = a.get("value", "")
+    def handle_endtag(self, tag):
+        if tag == "form" and self.in_form: self.in_form = False
+
+def main():
+    credentials = json.loads(sys.stdin.readline())
+    username = credentials["username"].strip()
+    password = credentials["password"]
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    try:
+        with opener.open(PORTAL, timeout=20) as response:
+            page = response.read().decode("utf-8", "replace")
+        form = LoginForm(); form.feed(page)
+        if not form.action:
+            # If the Pi is already authenticated, a public HTTPS request will confirm it.
+            if check_internet(opener): print("Already online; no login needed."); return 0
+            print("Could not find the portal login form."); return 2
+        fields = dict(form.hidden)
+        fields.update({"username": username, "password": password})
+        fields.setdefault("dst", "")
+        fields.setdefault("popup", "false")
+        request = urllib.request.Request(
+            form.action,
+            data=urllib.parse.urlencode(fields).encode("utf-8"),
+            headers={"Referer": PORTAL, "Origin": urlsplit(PORTAL).scheme + "://" + urlsplit(PORTAL).netloc,
+                     "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0"},
+        )
+        with opener.open(request, timeout=25) as response:
+            response.read()
+        if check_internet(opener):
+            print("Portal login succeeded; internet access verified."); return 0
+        print("The portal accepted the request, but internet access could not be verified.")
+        print("Check the account details or portal response, then try again."); return 3
+    except urllib.error.HTTPError as exc:
+        print("Portal request failed with HTTP status %d." % exc.code); return 4
+    except Exception as exc:
+        print("Portal login/check failed: %s" % (str(exc) or exc.__class__.__name__)); return 5
+
+def check_internet(opener):
+    for url in CHECKS:
+        try:
+            with opener.open(url, timeout=12) as response:
+                host = urlsplit(response.geturl()).hostname or ""
+                if response.status < 400 and (host == "example.com" or host.endswith(".example.com") or host.endswith("neverssl.com")):
+                    return True
+        except Exception:
+            pass
+    return False
+
+raise SystemExit(main())
+'''
+
+def main() -> int:
+    try:
+        username = input("AUT student ID (you may enter the full @aut.ac.ir address): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled.", file=sys.stderr); return 1
+    if not username:
+        print("Student ID cannot be empty.", file=sys.stderr); return 1
+    if "@" in username:
+        username = username.split("@", 1)[0]
+    try:
+        password = getpass.getpass("AUT password (not saved): ")
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled.", file=sys.stderr); return 1
+    if not password:
+        print("Password cannot be empty.", file=sys.stderr); return 1
+    payload = json.dumps({"username": username, "password": password}, ensure_ascii=False) + "\n"
+    del password
+    remote_command = "python3 -c " + shlex.quote(REMOTE_CODE)
+    failed = False
+    for robot in ("robot1", "robot2"):
+        print(f"\nLogging {robot} into EE-AUT4 from the Pi...")
+        try:
+            result = subprocess.run(
+                ["ssh", "-T", robot, remote_command], input=payload, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+        except FileNotFoundError:
+            print("ssh was not found. Install openssh-client in WSL.", file=sys.stderr); return 2
+        if result.stdout.strip():
+            print(result.stdout.rstrip())
+        if result.returncode != 0:
+            failed = True
+            if result.stderr.strip(): print(result.stderr.rstrip(), file=sys.stderr)
+            print(f"{robot}: login/check failed (exit {result.returncode}).", file=sys.stderr)
+        else:
+            print(f"{robot}: done.")
+    # Drop the remaining WSL references to the password payload as soon as possible.
+    del payload
+    return 1 if failed else 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

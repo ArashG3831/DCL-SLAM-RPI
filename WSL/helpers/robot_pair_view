@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+set +u
+source /opt/ros/jazzy/setup.bash
+CANONICAL=/home/arash/webots_peer_lifecycle_validation_20260912_clean_20260915/install_canonical_thesis_20260907_symlink/setup.bash
+[ ! -f "$CANONICAL" ] || source "$CANONICAL"
+set -u
+OVERLAY="$(printenv ROBOT_PHYSICAL_INTERFACES_INSTALL || printf '%s' "$HOME/robot_physical_interfaces_compat/install_isolated")"
+[ -f "$OVERLAY/setup.bash" ] || { echo "Missing ROS message overlay: $OVERLAY" >&2; exit 2; }
+set +u
+source "$OVERLAY/setup.bash"
+set -u
+export ROS_DOMAIN_ID="$(printenv ROBOT_PAIR_ROS_DOMAIN_ID || printf 0)"
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+unset ROS_LOCALHOST_ONLY
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+export CYCLONEDDS_URI="file://$(printenv ROBOT_PAIR_CYCLONEDDS || printf '%s' "$HOME/.cyclonedds_robot2_loopback.xml")"
+PORT="$(printenv ROBOT_PAIR_VIEW_PORT || printf 8090)"
+WSL_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+[ -n "$WSL_IP" ] || { echo "Could not determine the WSL IPv4 address." >&2; exit 2; }
+LAN_IP="$(powershell.exe -NoProfile -Command '$c=Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq "Up" -and $_.NetAdapter.HardwareInterface -and $_.IPv4DefaultGateway -and $_.IPv4Address } | Sort-Object @{ Expression = { if ($_.InterfaceAlias -match "Wi-Fi|Wireless") { 0 } else { 1 } } } | Select-Object -First 1; $c.IPv4Address[0].IPAddress' 2>/dev/null | tr -d '\r')"
+[ -n "$LAN_IP" ] || { echo "Could not determine this PC's Wi-Fi IPv4 address." >&2; exit 2; }
+
+WSL_MODE="$(powershell.exe -NoProfile -Command '$cfg=Join-Path $env:USERPROFILE ".wslconfig"; if ((Test-Path $cfg) -and (Select-String -Path $cfg -Pattern "^\s*networkingMode\s*=\s*mirrored\s*$" -Quiet)) { "mirrored" } else { "nat" }' 2>/dev/null | tr -d '\r')"
+[ -n "$WSL_MODE" ] || WSL_MODE=nat
+if [ "$WSL_MODE" = mirrored ]; then
+    LAN_CIDR="$(powershell.exe -NoProfile -Command '$c=Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq "Up" -and $_.NetAdapter.HardwareInterface -and $_.IPv4DefaultGateway -and $_.IPv4Address } | Sort-Object @{ Expression = { if ($_.InterfaceAlias -match "Wi-Fi|Wireless") { 0 } else { 1 } } } | Select-Object -First 1; "$($c.IPv4Address[0].IPAddress)/$($c.IPv4Address[0].PrefixLength)"' 2>/dev/null | tr -d '\r')"
+    [ -n "$LAN_CIDR" ] || { echo "Could not determine the Wi-Fi subnet for the mirrored-mode firewall rule." >&2; exit 2; }
+fi
+
+if [ "$(printenv ROBOT_PAIR_VIEW_DRY_RUN || printf 0)" != 1 ]; then
+    if [ "$WSL_MODE" = mirrored ]; then
+        FW_READY="$(powershell.exe -NoProfile -Command "if ((Get-NetFirewallRule -Name 'RobotPairDashboard_$PORT' -ErrorAction SilentlyContinue | Where-Object Enabled -eq True) -and (Get-NetFirewallHyperVRule -Name 'RobotPairDashboard_$PORT' -ErrorAction SilentlyContinue | Where-Object Enabled -eq True)) { 'True' } else { 'False' }" 2>/dev/null | tr -d '\r' || true)"
+        NEED_SETUP=0
+        [ "$FW_READY" = True ] || NEED_SETUP=1
+    else
+        PROXY_TABLE="$(powershell.exe -NoProfile -Command '& "$env:WINDIR\System32\netsh.exe" interface portproxy show v4tov4' 2>/dev/null | tr -d '\r' || true)"
+        FW_READY="$(powershell.exe -NoProfile -Command "Get-NetFirewallRule -Name 'RobotPairDashboard_$PORT' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Enabled" 2>/dev/null | tr -d '\r' || true)"
+        NEED_SETUP=0
+        if ! printf '%s\n' "$PROXY_TABLE" | grep -Eq "^[[:space:]]*0\\.0\\.0\\.0[[:space:]]+$PORT[[:space:]]+$WSL_IP[[:space:]]+$PORT([[:space:]]|$)" || [ "$FW_READY" != True ]; then NEED_SETUP=1; fi
+    fi
+    if [ "$NEED_SETUP" = 1 ]; then
+        if [ "$WSL_MODE" = mirrored ]; then
+            PS_CHILD="\$ErrorActionPreference='Stop'; Get-NetFirewallRule -Name 'RobotPairDashboard_$PORT' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; New-NetFirewallRule -Name 'RobotPairDashboard_$PORT' -DisplayName 'Robot Pair Dashboard $PORT (local subnet)' -Direction Inbound -Action Allow -Enabled True -Profile Any -Protocol TCP -LocalPort $PORT -RemoteAddress LocalSubnet | Out-Null; if (Get-NetFirewallHyperVRule -Name 'RobotPairDashboard_$PORT' -ErrorAction SilentlyContinue) { Set-NetFirewallHyperVRule -Name 'RobotPairDashboard_$PORT' -Enabled True -Direction Inbound -Action Allow -Protocol TCP -LocalPorts $PORT -RemoteAddresses '$LAN_CIDR' | Out-Null } else { New-NetFirewallHyperVRule -Name 'RobotPairDashboard_$PORT' -DisplayName 'Robot Pair Dashboard $PORT (local subnet)' -Direction Inbound -Action Allow -Enabled True -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Protocol TCP -LocalPorts $PORT -RemoteAddresses '$LAN_CIDR' | Out-Null }"
+        else
+            PS_CHILD="\$ErrorActionPreference='Stop'; & \"\$env:WINDIR\\System32\\netsh.exe\" interface portproxy delete v4tov4 listenaddress=0.0.0.0 listenport=$PORT 2>\$null | Out-Null; & \"\$env:WINDIR\\System32\\netsh.exe\" interface portproxy add v4tov4 listenaddress=0.0.0.0 listenport=$PORT connectaddress=$WSL_IP connectport=$PORT | Out-Null; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }; Get-NetFirewallRule -Name 'RobotPairDashboard_$PORT' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; New-NetFirewallRule -Name 'RobotPairDashboard_$PORT' -DisplayName 'Robot Pair Dashboard $PORT (local subnet)' -Direction Inbound -Action Allow -Enabled True -Profile Any -Protocol TCP -LocalPort $PORT -RemoteAddress LocalSubnet | Out-Null"
+        fi
+        CHILD_ENC="$(python3 -c 'import base64,sys; print(base64.b64encode(sys.argv[1].encode("utf-16le")).decode())' "$PS_CHILD")"
+        PS_PARENT="\$p=Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile -EncodedCommand $CHILD_ENC'; if (\$p.ExitCode -ne 0) { exit \$p.ExitCode }; Write-Output 'PHONE_FORWARD_READY'"
+        PARENT_ENC="$(python3 -c 'import base64,sys; print(base64.b64encode(sys.argv[1].encode("utf-16le")).decode())' "$PS_PARENT")"
+        if ! powershell.exe -NoProfile -EncodedCommand "$PARENT_ENC" >/dev/null; then
+            echo "Windows firewall/forwarding setup was canceled or failed; no dashboard process was started." >&2
+            exit 3
+        fi
+    fi
+fi
+
+echo "Dashboard network mode: $WSL_MODE"
+echo "Robot pair dashboard on this PC: http://localhost:$PORT/"
+echo "Open on your phone (same Wi-Fi): http://$LAN_IP:$PORT/"
+if [ "$(printenv ROBOT_PAIR_VIEW_DRY_RUN || printf 0)" = 1 ]; then
+    echo "Dry run only: Windows forwarding/firewall rules were not changed."
+    exit 0
+fi
+dashboard_pids() {
+    pgrep -f "^python3 -B -u ${HOME}/robot_pair_dashboard[.]py --port ${PORT}$" || true
+}
+OLD_PIDS="$(dashboard_pids)"
+if [ -n "$OLD_PIDS" ]; then
+    echo "Stopping existing dashboard process(es): $(printf '%s' "$OLD_PIDS" | tr '\n' ' ')"
+    for PID in $OLD_PIDS; do kill -INT "$PID" 2>/dev/null || true; done
+    for _ in $(seq 1 25); do
+        [ -z "$(dashboard_pids)" ] && break
+        sleep 0.1
+    done
+    OLD_PIDS="$(dashboard_pids)"
+    if [ -n "$OLD_PIDS" ]; then
+        for PID in $OLD_PIDS; do kill -TERM "$PID" 2>/dev/null || true; done
+        for _ in $(seq 1 10); do
+            [ -z "$(dashboard_pids)" ] && break
+            sleep 0.1
+        done
+        OLD_PIDS="$(dashboard_pids)"
+    fi
+    if [ -n "$OLD_PIDS" ]; then
+        for PID in $OLD_PIDS; do kill -KILL "$PID" 2>/dev/null || true; done
+    fi
+fi
+if ss -ltn "sport = :$PORT" | grep -q LISTEN; then
+    echo "Port $PORT is occupied by a different service; refusing to stop it." >&2
+    exit 4
+fi
+exec python3 -B -u "$HOME/robot_pair_dashboard.py" --port "$PORT"
+

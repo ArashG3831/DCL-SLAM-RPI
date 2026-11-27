@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+PI=robot2
+# Robot 2's remote stop first sends SIGINT to the owned navigation process
+# groups, then escalates within a short bound. Keep an outer cap in case SSH
+# or the remote host is unavailable.
+timeout 9s ssh \
+  -o BatchMode=yes \
+  -o ConnectTimeout=2 \
+  -o ConnectionAttempts=1 \
+  -o ServerAliveInterval=1 \
+  -o ServerAliveCountMax=2 \
+  "$PI" \
+  bash /home/robot1/robot2_custom_frontier_visual_stop.sh

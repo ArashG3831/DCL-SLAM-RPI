@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+ROBOT1_VISUAL_ENV="${ROBOT1_VISUAL_ENV:-$HOME/.robot1_visual.env}"
+if [ -f "$ROBOT1_VISUAL_ENV" ]; then
+  # shellcheck disable=SC1090
+  source "$ROBOT1_VISUAL_ENV"
+fi
+: "${ROBOT1_PI:?Set ROBOT1_PI=robot1@<Robot-1-Pi-IP> or create $HOME/.robot1_visual.env}"
+REMOTE_STOP="${ROBOT1_REMOTE_STOP:-/home/robot1/robot1_custom_frontier_visual_stop.sh}"
+# The remote stop bounds motion-process shutdown to about 4.5 seconds. Keep
+# artifact finalization in the background, with extra time for SSH overhead.
+exec timeout 9s ssh \
+  -o BatchMode=yes \
+  -o ConnectTimeout=2 \
+  -o ConnectionAttempts=1 \
+  -o ServerAliveInterval=1 \
+  -o ServerAliveCountMax=2 \
+  "$ROBOT1_PI" bash "$REMOTE_STOP"

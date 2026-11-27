@@ -1,0 +1,14 @@
+v2rayN settings expected by ~/.v2ray-wsl-proxy.sh
+
+- Start v2rayN and select a working server/node.
+- Set the local mixed listening port to TCP 30808.
+- The WSL helper first checks `127.0.0.1:30808` for mirrored mode, then falls back to the Windows host gateway for NAT. In NAT mode, enable "Allow connections from the LAN" so WSL can connect through the gateway.
+- Disable "New port for LAN". If a separate LAN port is enabled, update V2RAY_PORT in ~/.v2ray-wsl-proxy.sh to that port instead.
+- Permit the listener through Windows Firewall for the WSL virtual network. Avoid exposing this proxy listener to the whole Wi-Fi if a narrower rule is available.
+- Windows System Proxy and TUN are not required for the WSL shell helper. proxy_on/proxy_off set per-shell environment variables.
+
+The helper defaults to V2RAY_PORT=30808 and discovers the Windows host through WSL's default route. It also defines proxy_test to check the listener and proxy egress.
+
+References:
+https://github.com/2dust/v2rayN/wiki/Description-of-some-ui
+https://github.com/2dust/v2rayN/discussions/9747

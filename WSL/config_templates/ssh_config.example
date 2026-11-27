@@ -1,0 +1,17 @@
+Host robot1
+    HostName 172.21.192.130
+    HostKeyAlias 172.21.192.130
+    User robot1
+    IdentityFile ~/.ssh/id_ed25519_robot1
+    IdentitiesOnly yes
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
+
+Host robot2
+    HostName 172.21.192.132
+    HostKeyAlias 172.21.192.132
+    User robot2
+    IdentityFile ~/.ssh/id_ed25519_robot2
+    IdentitiesOnly yes
+    ServerAliveInterval 15
+    ServerAliveCountMax 3

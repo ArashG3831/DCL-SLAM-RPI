@@ -1,0 +1,1935 @@
+#!/usr/bin/env python3
+"""Fetch finalized Robot 1/2 artifacts over SSH and render a safe physical video."""
+from __future__ import annotations
+import csv, datetime as dt, importlib.util, inspect, json, math, os, re, shutil, statistics, subprocess, sys, tempfile, time
+from pathlib import Path
+try:
+    import numpy as np
+    import robot_pair_video_rosbag_export as rosbag_export
+except Exception as exc:
+    print(f"ERROR: numpy is required: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+
+WORKSPACE = Path("/home/arash/webots_peer_lifecycle_validation_20260912_clean_20260915")
+RENDERER = WORKSPACE / "src/my_epuck_project/tools/render_physical_robot_animation.py"
+REPORT_TOOL = WORKSPACE / "src/my_epuck_project/tools/generate_offline_run_report.py"
+RESULTS = WORKSPACE / "results/physical_robot_pair_video_runs"
+DESKTOP = Path(os.environ.get("ROBOT_VIDEO_DESKTOP", "/mnt/c/Users/Asus/Desktop"))
+FFMPEG_EXE = Path(os.environ.get("FFMPEG_EXE", "/mnt/c/ffmpeg-7.1-full_build/bin/ffmpeg.exe"))
+FFMPEG_WRAPPER = Path("/home/arash/robot_pair_ffmpeg")
+FFMPEG_LINK_DIR = Path("/tmp/robot_render_ffmpeg")
+WINDOWS_TEMP = Path(os.environ.get("ROBOT_VIDEO_TEMP", "/mnt/c/Users/Asus/AppData/Local/Temp"))
+FFMPEG_TEMP = WINDOWS_TEMP / "robot_pair_video_chunks"
+PAIR_START_LIMIT_S = 300.0
+MAX_CLOCK_SKEW_S = 3.0
+PROJECT_SRC = WORKSPACE / "src/my_epuck_project"
+if str(PROJECT_SRC) not in sys.path:
+    sys.path.insert(0, str(PROJECT_SRC))
+from my_epuck_project.handoff_map_alignment import estimate_occupancy_map_alignment
+SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ConnectionAttempts=1"]
+
+FINALIZATION_WAIT_S = 90.0
+FINALIZATION_POLL_S = 2.0
+
+def pending_run_needs_wait(record):
+    pending=record.get("pending_finalization_run_id")
+    return bool(pending and pending!=record.get("run_id"))
+
+def active_run_blocks_selection(record):
+    return bool(record.get("active_run_id"))
+
+def legacy_process_outcomes(stack_log, started, finished_cleanly):
+    """Reconcile legacy raw-run process exits without rejecting shutdown-only errors."""
+    deaths=list(re.finditer(
+        r"process has died \[pid (\d+), exit code ([^,\]]+)", stack_log))
+    dead={m.group(1) for m in deaths}
+    clean=set(finished_cleanly)
+    started=set(started)
+    signals=list(re.finditer(r"signal_handler\(SIG(?:INT|TERM)", stack_log))
+    accounted=bool(started) and started==(clean|dead) and not (clean&dead)
+    parsed=stack_log.count("process has died")==len(deaths)
+    normal=accounted and parsed and not dead
+    teardown=(accounted and parsed and bool(dead) and bool(signals)
+        and all(any(sig.start()<death.start() for sig in signals) for death in deaths))
+    return {"eligible":normal or teardown,
+        "clean_process_count":len(started&clean),
+        "shutdown_exit_process_count":len(started&dead)}
+
+REMOTE_SCAN = r'''
+import datetime as dt, hashlib, json, os, re
+from pathlib import Path
+# LEGACY_PROCESS_OUTCOMES
+robot=os.environ["ROBOT_ID"]
+root=Path("/home/robot1") / f"{robot}_frontier_exploration_results"
+def parse(value):
+    try:
+        text=str(value)
+        if text.endswith("Z"): text=text[:-1]+"+00:00"
+        result=dt.datetime.fromisoformat(text)
+        return result.replace(tzinfo=dt.timezone.utc) if result.tzinfo is None else result.astimezone(dt.timezone.utc)
+    except (TypeError,ValueError): return None
+runs=[]
+active_run_id=None
+pending_finalization_run_id=None
+state_dir=Path("/tmp")/f"{robot}_custom_frontier_visual"
+try:
+    active=(state_dir/"active_run").read_text().strip()
+    runner=(state_dir/"runner.pid").read_text().strip()
+    launch=(state_dir/"launch.pid").read_text().strip()
+    runner_live=False
+    if runner.isdigit() and Path(f"/proc/{runner}/cmdline").is_file():
+        cmdline=Path(f"/proc/{runner}/cmdline").read_bytes().replace(b"\0",b" ").decode(errors="replace")
+        expected=f"/home/robot1/{robot}_custom_frontier_visual_run.sh"
+        runner_live=expected in cmdline
+    launch_live=False
+    if launch.isdigit() and Path(f"/proc/{launch}/cmdline").is_file():
+        status=Path(f"/proc/{launch}/status").read_text(errors="replace")
+        state=next((line.split()[1] for line in status.splitlines()
+                    if line.startswith("State:")), "")
+        cmdline=Path(f"/proc/{launch}/cmdline").read_bytes().replace(b"\0",b" ").decode(errors="replace")
+        launch_live=(state!="Z" and
+            (f"{robot}_custom_frontier_solo_launch.py" in cmdline or
+             f"{robot}_custom_frontier_solo_v2_launch.py" in cmdline))
+    if runner_live:
+        active_path=Path(active)
+        if active_path.is_dir():
+            if launch_live:
+                active_run_id=active_path.name
+            else:
+                complete=False
+                for final_path in active_path.glob("observer/*/artifact_finalization.json"):
+                    try:
+                        final=json.loads(final_path.read_text())
+                        complete=(final.get("complete") is True and
+                                  str(final.get("status","")).upper()=="COMPLETE")
+                    except (OSError,ValueError,json.JSONDecodeError):
+                        pass
+                if not complete:
+                    pending_finalization_run_id=active_path.name
+except (OSError,ValueError):
+    pass
+if root.is_dir():
+    for artifact in root.iterdir():
+        if not artifact.is_dir() or not artifact.name.startswith(robot+"_"): continue
+        manifest_paths=list(artifact.glob("observer/*/run_manifest.json"))
+        for mp in manifest_paths:
+            obs=mp.parent
+            fp=obs/"artifact_finalization.json"
+            if not fp.is_file(): continue
+            try:
+                manifest=json.loads(mp.read_text())
+                final=json.loads(fp.read_text())
+            except (OSError,ValueError,json.JSONDecodeError): continue
+            if final.get("complete") is not True or str(final.get("status","")).upper()!="COMPLETE": continue
+            if manifest.get("hostname")!=robot: continue
+            start=parse(manifest.get("utc_start_time"))
+            try: duration=float(manifest.get("elapsed_duration_s"))
+            except (TypeError,ValueError): continue
+            if start is None or not duration>0: continue
+            frontend=artifact/"frontend"
+            if not frontend.is_dir(): frontend=artifact/"unknown_pose_diagnostics"
+            runs.append({
+                "robot":robot,"run_id":str(manifest.get("run_id") or obs.name),
+                "artifact_path":str(artifact),"observer_path":str(obs),
+                "frontend_path":str(frontend) if frontend.is_dir() else "",
+                "utc_start_time":manifest.get("utc_start_time"),
+                "elapsed_duration_s":duration,"manifest":manifest,
+                "renderable":((obs/f"{robot}_timeseries.csv").is_file()
+                    and (obs/"events.jsonl").is_file()
+                    and (obs/"forensic/transforms.csv").is_file()
+                    and any((obs/"forensic/maps").glob("*_map.npz")))})
+        # Use observer exports only when they contain the renderer's required
+        # timeline, TF, and maps. Otherwise fall through to the raw finalized bag.
+        if any(r.get("artifact_path")==str(artifact) and r.get("renderable") for r in runs):
+            continue
+        provenance=artifact/"configs/provenance.txt"
+        artifact_list=artifact/"artifact_list.txt"
+        runtime=artifact/"runtime_diagnostics.jsonl"
+        metadata=artifact/"raw/rosbag/metadata.yaml"
+        bag=artifact/"raw/rosbag/rosbag_0.db3"
+        if not all(path.is_file() for path in (provenance,artifact_list,runtime,metadata,bag)):
+            continue
+        try:
+            fields={}
+            for line in provenance.read_text(errors="replace").splitlines():
+                if "=" in line:
+                    key,value=line.split("=",1); fields[key.strip()]=value.strip()
+            if fields.get("physical_robot")!=f"Robot {robot[-1]}":
+                continue
+            cleanup_inferred=False
+            clean_process_count=0
+            shutdown_exit_process_count=0
+            recovered=False
+            recovery={}
+            recovery_path=artifact/"artifact_recovery.json"
+            cleanup_status=fields.get("cleanup_status")
+            if recovery_path.is_file():
+                try:
+                    recovery=json.loads(recovery_path.read_text())
+                    if (recovery.get("recovery_status")!="sqlite_salvaged_after_power_loss"
+                        or recovery.get("run_id")!=artifact.name
+                        or recovery.get("robot")!=robot
+                        or recovery.get("clean_shutdown") is not False
+                        or recovery.get("sqlite_quick_check")!="ok"
+                        or recovery.get("rosbag2_reindex")!="success"
+                        or recovery.get("recovered_database_path")!="raw/rosbag/rosbag_0.db3"):
+                        continue
+                    digest=hashlib.sha256()
+                    with bag.open("rb") as stream:
+                        for block in iter(lambda:stream.read(1024*1024),b""):
+                            digest.update(block)
+                    if digest.hexdigest()!=recovery.get("recovered_database_sha256"):
+                        continue
+                    start_ns=int(recovery["start_time_ns"])
+                    end_ns=int(recovery["end_time_ns"])
+                    if end_ns<=start_ns:
+                        continue
+                    start=dt.datetime.fromtimestamp(start_ns/1e9,dt.timezone.utc)
+                    finished=dt.datetime.fromtimestamp(end_ns/1e9,dt.timezone.utc)
+                    duration=(end_ns-start_ns)/1e9
+                    if abs(float(recovery["duration_s"])-duration)>0.001:
+                        continue
+                    recovered=True
+                except (OSError,ValueError,TypeError,KeyError,json.JSONDecodeError,OverflowError):
+                    continue
+            else:
+                if cleanup_status!="complete":
+                    # Older raw artifacts omit cleanup_status. Require a stopped
+                    # bag and account for all launched ROS processes. Permit a
+                    # non-zero exit only after SIGINT/SIGTERM teardown has begun.
+                    if cleanup_status not in (None,""):
+                        continue
+                    bag_log=(artifact/"logs/rosbag_record.log").read_text(errors="replace")
+                    stack_log=(artifact/"logs/stack.log").read_text(errors="replace")
+                    if "[rosbag2_recorder]: Recording stopped" not in bag_log:
+                        continue
+                    started=set(re.findall(r"process started with pid \[(\d+)\]",stack_log))
+                    finished_cleanly=set(re.findall(r"process has finished cleanly \[pid (\d+)\]",stack_log))
+                    outcomes=legacy_process_outcomes(stack_log,started,finished_cleanly)
+                    if not outcomes["eligible"]:
+                        continue
+                    cleanup_inferred=True
+                    clean_process_count=outcomes["clean_process_count"]
+                    shutdown_exit_process_count=outcomes["shutdown_exit_process_count"]
+                finished=parse(fields.get("finished_utc"))
+                with runtime.open(errors="replace") as stream:
+                    first=json.loads(next(stream))
+                start_ns=int(first.get("wall_time_ns",0))
+                start=dt.datetime.fromtimestamp(start_ns/1e9,dt.timezone.utc) if start_ns else None
+        except (OSError,ValueError,TypeError,StopIteration,json.JSONDecodeError,OverflowError):
+            continue
+        if start is None or finished is None or finished<=start: continue
+        duration=(finished-start).total_seconds()
+        frontend=artifact/"frontend"
+        if not frontend.is_dir(): frontend=artifact/"unknown_pose_diagnostics"
+        manifest={"hostname":robot,"run_id":artifact.name,
+            "utc_start_time":start.isoformat().replace("+00:00","Z"),
+            "elapsed_duration_s":duration,
+            "clean_shutdown":False if recovered else shutdown_exit_process_count==0}
+        if recovered:
+            manifest["artifact_recovery_status"]=recovery["recovery_status"]
+        interface_prefix=fields.get("interface_package_prefix") or fields.get("runtime_package_prefix","")
+        interface_setup_bash=(str(Path(interface_prefix).parent/"setup.bash")
+            if interface_prefix else "")
+        runs.append({"robot":robot,"run_id":artifact.name,
+            "artifact_path":str(artifact),"observer_path":"",
+            "frontend_path":str(frontend) if frontend.is_dir() else "",
+            "utc_start_time":manifest["utc_start_time"],
+            "elapsed_duration_s":duration,"manifest":manifest,
+            "interface_setup_bash":interface_setup_bash,
+            "cleanup_status_inferred":cleanup_inferred,
+            "clean_process_count":clean_process_count,
+            "shutdown_exit_process_count":shutdown_exit_process_count,
+            "artifact_recovery_status":recovery.get("recovery_status","") if recovered else "",
+            "renderable":False,"artifact_schema":"raw_rosbag"})
+if runs:
+    runs.sort(key=lambda x:(parse(x["utc_start_time"]),x["run_id"]))
+    selected=runs[-1]
+    selected["active_run_id"]=active_run_id
+    selected["pending_finalization_run_id"]=pending_finalization_run_id
+    # Read only PeerMap receipt timestamps on the robot; never transfer or
+    # deserialize the large bag for this timing field.
+    bag=Path(selected["artifact_path"])/"raw/rosbag/rosbag_0.db3"
+    selected["peer_map_receipt_epoch_s"]=None
+    try:
+        import sqlite3
+        conn=sqlite3.connect(f"file:{bag}?mode=ro",uri=True)
+        peer="robot2" if robot=="robot1" else "robot1"
+        topic=f"/cslam/unknown_pose/{peer}/local_map"
+        row=conn.execute("SELECT id FROM topics WHERE name=?",(topic,)).fetchone()
+        if row:
+            selected["peer_map_receipt_epoch_s"]=[int(x[0])/1e9 for x in
+                conn.execute("SELECT timestamp FROM messages WHERE topic_id=? ORDER BY timestamp",(row[0],))]
+        conn.close()
+    except Exception:
+        pass
+    print(json.dumps(selected,separators=(",",":")))
+else:
+    print(json.dumps({"robot":robot,"error":f"no finalized artifact under {root}",
+                      "active_run_id":active_run_id,
+                      "pending_finalization_run_id":pending_finalization_run_id}))
+'''
+
+def utc(value):
+    if not value: return None
+    try:
+        text=str(value)
+        if text.endswith("Z"): text=text[:-1]+"+00:00"
+        result=dt.datetime.fromisoformat(text)
+        return result.replace(tzinfo=dt.timezone.utc) if result.tzinfo is None else result.astimezone(dt.timezone.utc)
+    except (TypeError,ValueError): return None
+
+def norm(value):
+    return re.sub(r"robot[12]", "robot", str(value or "").strip().lower())
+
+def pair_manifest_check(first, second):
+    a,b=first["manifest"],second["manifest"]
+    sa,sb=utc(a.get("utc_start_time")),utc(b.get("utc_start_time"))
+    if sa is None or sb is None: return False,"missing UTC start time"
+    delta=abs((sa-sb).total_seconds())
+    if delta>PAIR_START_LIMIT_S: return False,f"starts differ by {delta:.1f}s"
+    try: da,db=float(a["elapsed_duration_s"]),float(b["elapsed_duration_s"])
+    except (KeyError,TypeError,ValueError): return False,"missing run duration"
+    overlap=(min(sa+dt.timedelta(seconds=da),sb+dt.timedelta(seconds=db))-max(sa,sb)).total_seconds()
+    if overlap<=0: return False,"run intervals do not overlap"
+    for key in ("experiment_condition","world_profile","launch_file"):
+        if a.get(key) and b.get(key) and norm(a[key])!=norm(b[key]):
+            return False,f"{key} differs"
+    return True,f"overlap {overlap:.1f}s; start difference {delta:.1f}s"
+
+def call(command, *, input_text=None, timeout=30):
+    return subprocess.run(command,input=input_text,text=True,capture_output=True,timeout=timeout,check=False)
+
+def discover(robot):
+    remote_scan=REMOTE_SCAN.replace(
+        "# LEGACY_PROCESS_OUTCOMES", inspect.getsource(legacy_process_outcomes))
+    stdin=f"ROBOT_ID={robot} python3 - <<'PY'\n{remote_scan}\nPY\n"
+    deadline=time.monotonic()+FINALIZATION_WAIT_S
+    announced_pending=None
+    while True:
+        try: result=call(["ssh",*SSH_OPTIONS,robot,"bash -s"],input_text=stdin,timeout=12)
+        except (OSError,subprocess.TimeoutExpired) as exc: return None,str(exc)
+        if result.returncode: return None,(result.stderr or result.stdout or "SSH failed").strip()[-500:]
+        try: data=json.loads(result.stdout.strip().splitlines()[-1])
+        except (IndexError,ValueError,json.JSONDecodeError) as exc:
+            return None,f"invalid remote metadata: {exc}"
+        if active_run_blocks_selection(data):
+            return None,(f"active run: {robot} run {data['active_run_id']} is still running; "
+                         "stop it before rendering")
+        if pending_run_needs_wait(data):
+            pending=data["pending_finalization_run_id"]
+            if time.monotonic()>=deadline:
+                return None,(f"finalization wait timed out: {robot} run {pending} "
+                             f"has stopped but its artifact is not finalized")
+            if pending!=announced_pending:
+                print(f"{robot.title()} run {pending} has stopped; waiting for artifact finalization before selecting.")
+                announced_pending=pending
+            time.sleep(FINALIZATION_POLL_S)
+            continue
+        if data.get("error"): return None,data["error"]
+        return data,""
+
+def scp_dir(robot,remote_path,local_parent):
+    local_parent.mkdir(parents=True,exist_ok=True)
+    result=call(["scp","-q","-r",*SSH_OPTIONS,f"{robot}:{remote_path}",str(local_parent)],timeout=180)
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout or "scp failed").strip()[-500:])
+    copied=local_parent/Path(remote_path).name
+    if not copied.is_dir(): raise RuntimeError(f"copy missing: {copied}")
+    return copied
+
+def download(record,work):
+    robot=record["robot"]
+    campaign=work/"downloaded"/robot
+    campaign.mkdir(parents=True,exist_ok=True)
+    obs_parent=campaign/"observer"
+    obs_parent.mkdir(parents=True,exist_ok=True)
+    observer=scp_dir(robot,record["observer_path"],obs_parent)
+    if not (observer/f"{robot}_timeseries.csv").is_file():
+        raise RuntimeError(f"{robot} artifact lacks {robot}_timeseries.csv")
+    if record.get("frontend_path"):
+        tmp=campaign/".frontend_source"
+        tmp.mkdir(parents=True,exist_ok=True)
+        try:
+            source=scp_dir(robot,record["frontend_path"],tmp)
+            dest=obs_parent/"frontend"
+            dest.mkdir(parents=True,exist_ok=True)
+            for path in source.rglob("*"):
+                if path.is_file():
+                    target=dest/path.relative_to(source)
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copy2(path,target)
+        except (RuntimeError,OSError) as exc:
+            print(f"WARN: {robot} frontend detail unavailable: {exc}")
+    return {"robot":robot,"campaign":campaign,"observer":observer,
+            "manifest":record["manifest"],"run_id":record["run_id"],"record":record}
+
+def ros_origin(observer,robot):
+    path=observer/f"{robot}_timeseries.csv"
+    values=[]
+    if not path.is_file(): return None
+    with path.open(newline="",encoding="utf-8",errors="replace") as stream:
+        for i,row in enumerate(csv.DictReader(stream)):
+            if i>=1000: break
+            try:
+                elapsed=float(row["elapsed_s"])
+                ros=float(row["ros_time_sec"])+float(row.get("ros_time_nanosec") or 0)*1e-9
+                if ros>1e6 and math.isfinite(ros-elapsed): values.append(ros-elapsed)
+            except (KeyError,TypeError,ValueError): pass
+    return statistics.median(values) if values else None
+
+def npz_data(path):
+    with np.load(path,allow_pickle=True) as data:
+        return json.loads(str(data["metadata_json"].item())),np.asarray(data["occupancy"],dtype=np.int8).copy()
+
+def maps_for_frame(observer,frame_id):
+    result=[]
+    root=observer/"forensic"/"maps"
+    if not root.is_dir(): return result
+    for path in sorted(root.glob("*.npz")):
+        try: metadata,grid=npz_data(path)
+        except (OSError,KeyError,ValueError,json.JSONDecodeError): continue
+        if str(metadata.get("frame_id","")).strip("/") == frame_id.strip("/"):
+            result.append((path,metadata,grid))
+    return result
+
+def shared_maps(observer):
+    return maps_for_frame(observer,"shared_map")
+
+def shared_tf_count(observer,robot):
+    path=observer/"forensic"/"transforms.csv"
+    if not path.is_file(): return 0
+    with path.open(newline="",encoding="utf-8",errors="replace") as stream:
+        return sum(
+            1 for row in csv.DictReader(stream)
+            if str(row.get("target_frame","")).lstrip("/")=="shared_map"
+            and str(row.get("source_frame","")).strip("/")==f"{robot}/odom"
+            and str(row.get("available","")).lower()=="true")
+
+def maps_for_topic(observer,topic,frame_id=None):
+    result=[]
+    root=observer/"forensic"/"maps"
+    if not root.is_dir(): return result
+    for path in sorted(root.glob("*.npz")):
+        try: metadata,grid=npz_data(path)
+        except (OSError,KeyError,ValueError,json.JSONDecodeError): continue
+        if metadata.get("source_topic")!=topic: continue
+        if frame_id is not None and str(metadata.get("frame_id","")).strip("/")!=frame_id.strip("/"):
+            continue
+        result.append((path,metadata,grid))
+    return result
+
+def local_map_odom_tf_count(observer,robot):
+    path=observer/"forensic"/"transforms.csv"
+    if not path.is_file(): return 0
+    with path.open(newline="",encoding="utf-8",errors="replace") as stream:
+        return sum(1 for row in csv.DictReader(stream)
+            if str(row.get("target_frame","")).strip("/")==f"{robot}/map"
+            and str(row.get("source_frame","")).strip("/")==f"{robot}/odom"
+            and str(row.get("available","")).lower()=="true")
+
+def _angle(value):
+    return math.atan2(math.sin(value),math.cos(value))
+
+def _compose_se2(first,second):
+    x,y,yaw=first; u,v,other_yaw=second
+    c=math.cos(yaw); q=math.sin(yaw)
+    return (x+c*u-q*v,y+q*u+c*v,_angle(yaw+other_yaw))
+
+def _inverse_se2(pose):
+    x,y,yaw=pose
+    c=math.cos(yaw); q=math.sin(yaw)
+    return (-c*x-q*y,q*x-c*y,_angle(-yaw))
+
+def _accepted_frontend_relative_pose(sources):
+    """Resolve map-frame direction from explicit map labels, then cross-check records."""
+    records=[]
+    frontend_present=set()
+    initial_present=set()
+    for robot in ("robot1","robot2"):
+        frontend_path=sources[robot]["observer"].parent/"frontend"/f"{robot}_unknown_pose_frontend.json"
+        try:
+            data=json.loads(frontend_path.read_text(encoding="utf-8"))
+        except (OSError,ValueError,json.JSONDecodeError):
+            data=None
+        if data is not None:
+            hypothesis=data.get("accepted_hypothesis") or {}
+            if not data.get("accepted") or not hypothesis.get("accepted") or hypothesis.get("status")!="ACCEPTED":
+                return None,f"{robot} frontend hypothesis is not accepted"
+            ids=(str(hypothesis.get("source_robot_id","")),
+                 str(hypothesis.get("target_robot_id","")))
+            if ids not in (("robot1","robot2"),("robot2","robot1")):
+                return None,f"{robot} frontend hypothesis has an invalid robot direction"
+            try:
+                pose=tuple(float(value) for value in hypothesis["transform_se2"][:3])
+                accepted_s=float(hypothesis.get("accepted_ros_time_s",data.get("accepted_ros_time_s")))
+            except (KeyError,TypeError,ValueError):
+                return None,f"{robot} frontend hypothesis lacks a complete transform or timestamp"
+            evidence_hash=str(hypothesis.get("evidence_set_hash",""))
+            if (len(pose)!=3 or not all(math.isfinite(value) for value in pose)
+                    or not math.isfinite(accepted_s) or not evidence_hash):
+                return None,f"{robot} frontend hypothesis contains invalid values"
+            records.append({"robot":robot,"kind":"frontend","pose":pose,"id_direction":ids,
+                "map_direction":None,"stamp":accepted_s,"hash":evidence_hash,
+                "source_key":str(hypothesis.get("source_keyframe_id","")),
+                "target_key":str(hypothesis.get("target_keyframe_id",""))})
+            frontend_present.add(robot)
+
+        initial_path=sources[robot]["observer"].parent/"frontend"/f"{robot}_initial_relative_pose.json"
+        try:
+            initial=json.loads(initial_path.read_text(encoding="utf-8"))
+        except (OSError,ValueError,json.JSONDecodeError):
+            initial=None
+        if initial is not None:
+            if (initial.get("record_type")!="INITIAL_RELATIVE_POSE_ACCEPTED"
+                    or initial.get("status")!="ACCEPTED"):
+                return None,f"{robot} relative-pose result is not accepted"
+            ids=(str(initial.get("source_robot_id","")),
+                 str(initial.get("target_robot_id","")))
+            if ids not in (("robot1","robot2"),("robot2","robot1")):
+                return None,f"{robot} relative-pose result has an invalid robot direction"
+            frames=(str(initial.get("source_map",{}).get("frame_id","")).strip("/"),
+                    str(initial.get("target_map",{}).get("frame_id","")).strip("/"))
+            if frames==("robot1/map","robot2/map"):
+                map_direction=("robot1","robot2")
+            elif frames==("robot2/map","robot1/map"):
+                map_direction=("robot2","robot1")
+            else:
+                map_direction=None
+            value=initial.get("source_to_target",{})
+            try:
+                pose=(float(value["translation_x"]),float(value["translation_y"]),
+                      float(value["yaw_rad"]))
+                accepted_s=int(initial["acceptance_timestamp_ns"])/1e9
+            except (KeyError,TypeError,ValueError):
+                return None,f"{robot} accepted transform is incomplete"
+            evidence_hash=str(initial.get("evidence_set_hash",""))
+            if not all(math.isfinite(value) for value in pose) or not math.isfinite(accepted_s) or not evidence_hash:
+                return None,f"{robot} accepted transform contains invalid values"
+            records.append({"robot":robot,"kind":"initial_relative_pose","pose":pose,
+                "id_direction":ids,"map_direction":map_direction,"stamp":accepted_s,
+                "hash":evidence_hash,"source_key":str(initial.get("source_keyframe_id","")),
+                "target_key":str(initial.get("target_keyframe_id",""))})
+            initial_present.add(robot)
+
+    if not records:
+        return None,"neither run has a readable accepted frontend or initial relative-pose record"
+    if not frontend_present:
+        return None,"no accepted frontend hypothesis was recorded"
+    if set(record["robot"] for record in records)!={"robot1","robot2"}:
+        return None,"accepted relative-pose evidence is present for only one robot"
+    if not initial_present:
+        return None,"no accepted initial relative-pose record is available to cross-check the frontend hypothesis"
+    if len({record["hash"] for record in records})!=1:
+        return None,"the robots recorded different accepted frontend evidence sets"
+    explicit_directions={record["map_direction"] for record in records
+                         if record["kind"]=="initial_relative_pose" and record["map_direction"]}
+    if len(explicit_directions)>1:
+        return None,"accepted initial-pose records disagree on source/target map frames"
+    explicit_direction=next(iter(explicit_directions),None)
+
+    normalized=[]
+    conflicts=[]
+    for record in records:
+        direction=record["map_direction"] or record["id_direction"]
+        if record["kind"]=="frontend" and explicit_direction is not None:
+            direction=explicit_direction
+        if record["id_direction"]!=direction:
+            conflicts.append(
+                f"{record['robot']} {record['kind']} robot IDs {record['id_direction']} "
+                f"disagree with map-frame direction {direction}")
+        canonical=record["pose"] if direction==("robot1","robot2") else _inverse_se2(record["pose"])
+        normalized.append((record,canonical,direction))
+    canonical=normalized[0][1]
+    for record,value,_ in normalized[1:]:
+        if (math.hypot(canonical[0]-value[0],canonical[1]-value[1])>0.01
+                or abs(_angle(canonical[2]-value[2]))>0.01):
+            return None,"accepted transforms disagree after resolving explicit map-frame direction"
+    starts=[utc(sources[r]["manifest"]["utc_start_time"]).timestamp()
+            for r in ("robot1","robot2")]
+    ends=[starts[i]+float(sources[r]["manifest"]["elapsed_duration_s"])
+          for i,r in enumerate(("robot1","robot2"))]
+    overlap_start=max(starts);overlap_end=min(ends)
+    stamp=max(record["stamp"] for record,_,_ in normalized)
+    if not overlap_start<=stamp<=overlap_end:
+        return None,"the accepted frontend transform timestamp is outside the paired run overlap"
+    first=normalized[0][0]
+    return {"source_to_target":canonical,"accepted_utc_s":stamp,
+        "evidence_set_hash":first["hash"],
+        "source_map":"robot1/map","target_map":"robot2/map",
+        "record_source":"accepted handoff transform resolved by explicit source_map/target_map frame IDs",
+        "recorded_direction":first["id_direction"],
+        "resolved_direction":("robot1","robot2"),
+        "direction_resolution_basis":(
+            ["accepted initial-pose source_map/target_map frame IDs"]
+            if explicit_direction is not None else
+            ["source_robot_id/target_robot_id; inverse applied for reverse direction"]),
+        "direction_metadata_conflicts":conflicts,
+        "recorded_transform_se2":first["pose"],
+        "accepted_utc_times_s":[record["stamp"] for record,_,_ in normalized]},""
+
+def _accepted_initial_relative_pose(sources):
+    paths={robot:sources[robot]["observer"].parent/"frontend"/f"{robot}_initial_relative_pose.json"
+           for robot in ("robot1","robot2")}
+    # One-sided durable accepted-pose records can be cross-checked against a
+    # peer frontend hypothesis; do not require duplicate exporter files.
+    if not all(path.is_file() for path in paths.values()):
+        return _accepted_frontend_relative_pose(sources)
+    records=[]
+    for robot in ("robot1","robot2"):
+        path=paths[robot]
+        try: record=json.loads(path.read_text(encoding="utf-8"))
+        except (OSError,ValueError,json.JSONDecodeError): return None,f"{robot} relative-pose result is unreadable"
+        if record.get("record_type")!="INITIAL_RELATIVE_POSE_ACCEPTED" or record.get("status")!="ACCEPTED":
+            return None,f"{robot} relative-pose result is not accepted"
+        frames=(str(record.get("source_map",{}).get("frame_id","")).strip("/"),
+                str(record.get("target_map",{}).get("frame_id","")).strip("/"))
+        if frames==("robot1/map","robot2/map"):
+            direction=("robot1","robot2")
+        elif frames==("robot2/map","robot1/map"):
+            direction=("robot2","robot1")
+        else:
+            ids=(record.get("source_robot_id"),record.get("target_robot_id"))
+            if ids not in (("robot1","robot2"),("robot2","robot1")):
+                return None,f"{robot} relative-pose result has no usable map-frame direction"
+            direction=tuple(ids)
+        value=record.get("source_to_target",{})
+        try:
+            pose=(float(value["translation_x"]),float(value["translation_y"]),float(value["yaw_rad"]))
+            stamp_ns=int(record["acceptance_timestamp_ns"])
+        except (KeyError,TypeError,ValueError): return None,f"{robot} accepted transform is incomplete"
+        canonical=pose if direction==("robot1","robot2") else _inverse_se2(pose)
+        records.append((robot,record,canonical,stamp_ns/1e9,direction,pose))
+    first,second=records
+    if first[1].get("evidence_set_hash")!=second[1].get("evidence_set_hash"):
+        return None,"the two robots recorded different relative-pose evidence sets"
+    if (math.hypot(first[2][0]-second[2][0],first[2][1]-second[2][1])>0.01
+            or abs(_angle(first[2][2]-second[2][2]))>0.01):
+        return None,"the two robots recorded inconsistent accepted map transforms"
+    starts=[utc(sources[r]["manifest"]["utc_start_time"]).timestamp() for r in ("robot1","robot2")]
+    ends=[starts[i]+float(sources[r]["manifest"]["elapsed_duration_s"])
+          for i,r in enumerate(("robot1","robot2"))]
+    overlap_start=max(starts);overlap_end=min(ends)
+    stamp=max(first[3],second[3])
+    if not overlap_start<=stamp<=overlap_end:
+        return None,"the accepted relative-pose timestamp is outside the paired run overlap"
+    return {"source_to_target":first[2],"accepted_utc_s":stamp,
+        "evidence_set_hash":first[1].get("evidence_set_hash"),
+        "source_map":"robot1/map","target_map":"robot2/map",
+        "source_map_info":first[1].get("source_map"),
+        "target_map_info":first[1].get("target_map"),
+        "record_source":"paired accepted relative-pose records resolved by explicit map frame IDs",
+        "recorded_direction":first[4],
+        "resolved_direction":("robot1","robot2"),
+        "direction_resolution_basis":["accepted initial-pose source_map/target_map frame IDs"],
+        "direction_metadata_conflicts":[]},""
+
+def _map_origin_pose(meta):
+    origin=meta.get("origin",{})
+    position=origin.get("position",{}) if isinstance(origin,dict) else {}
+    orientation=origin.get("orientation",{}) if isinstance(origin,dict) else {}
+    yaw=2.0*math.atan2(float(orientation.get("z",0.0)),
+                       float(orientation.get("w",1.0)))
+    return (float(position.get("x",0.0)),float(position.get("y",0.0)),yaw)
+
+def _transformed_map_corners(meta,grid,source_to_common):
+    resolution=float(meta.get("resolution",0.0))
+    if resolution<=0:raise ValueError("map has invalid resolution")
+    ox,oy,oyaw=_map_origin_pose(meta)
+    height,width=grid.shape
+    c0,s0=math.cos(oyaw),math.sin(oyaw)
+    corners=[]
+    for lx,ly in ((0.0,0.0),(width*resolution,0.0),
+                  (0.0,height*resolution),(width*resolution,height*resolution)):
+        wx,wy=ox+c0*lx-s0*ly,oy+s0*lx+c0*ly
+        corners.append(_transform_xy((wx,wy),source_to_common))
+    return corners
+
+def _compose_binary_maps(robot1_entry,robot2_entry,robot2_to_common,resolution=None):
+    """Reproject grids into robot1/map; preserve mutual unknown and free consensus."""
+    _,meta1,grid1=robot1_entry
+    _,meta2,grid2=robot2_entry
+    res1=float(meta1.get("resolution",0.0));res2=float(meta2.get("resolution",0.0))
+    if res1<=0 or res2<=0 or abs(res1-res2)>1e-6:
+        raise ValueError("local map resolutions differ or are invalid")
+    resolution=float(resolution or res1)
+    if abs(resolution-res1)>1e-6:raise ValueError("composite resolution must match source maps")
+    corners=(_transformed_map_corners(meta1,grid1,(0.0,0.0,0.0))+
+             _transformed_map_corners(meta2,grid2,robot2_to_common))
+    min_x=min(x for x,_ in corners);max_x=max(x for x,_ in corners)
+    min_y=min(y for _,y in corners);max_y=max(y for _,y in corners)
+    x0=math.floor(min_x/resolution+1e-9)*resolution
+    y0=math.floor(min_y/resolution+1e-9)*resolution
+    width=max(1,int(math.ceil((max_x-x0)/resolution-1e-9)))
+    height=max(1,int(math.ceil((max_y-y0)/resolution-1e-9)))
+    xs=x0+(np.arange(width,dtype=np.float64)+0.5)*resolution
+    ys=y0+(np.arange(height,dtype=np.float64)+0.5)*resolution
+    xx,yy=np.meshgrid(xs,ys)
+    samples=[]
+    for (meta,grid,source_to_common) in (
+            (meta1,grid1,(0.0,0.0,0.0)),
+            (meta2,grid2,robot2_to_common)):
+        common_to_source=_inverse_se2(source_to_common)
+        tx,ty,theta=common_to_source;ct,st=math.cos(theta),math.sin(theta)
+        dx=xx-tx;dy=yy-ty
+        world_x=tx+ct*dx-st*dy;world_y=ty+st*dx+ct*dy
+        ox,oy,oyaw=_map_origin_pose(meta)
+        co,so=math.cos(oyaw),math.sin(oyaw)
+        dx=world_x-ox;dy=world_y-oy
+        local_x=co*dx+so*dy;local_y=-so*dx+co*dy
+        cols=np.floor(local_x/resolution+1e-8).astype(np.int64)
+        rows=np.floor(local_y/resolution+1e-8).astype(np.int64)
+        valid=(cols>=0)&(cols<grid.shape[1])&(rows>=0)&(rows<grid.shape[0])
+        source_values=np.full((height,width),-1,dtype=np.int8)
+        source_values[valid]=grid[rows[valid],cols[valid]]
+        samples.append(source_values)
+    any_known=(samples[0]>=0)|(samples[1]>=0)
+    any_occupied=(samples[0]>0)|(samples[1]>0)
+    occupancy=np.full((height,width),-1,dtype=np.int8)
+    occupancy[any_known]=0
+    occupancy[any_occupied]=100
+    metadata={"frame_id":"shared_map","source_frame_id":"robot1/map + robot2/map",
+      "source_topic":"paired_local_map_cellwise_overlay","resolution":resolution,
+      "width":width,"height":height,
+      "origin":{"position":{"x":x0,"y":y0,"z":0.0},
+        "orientation":{"x":0.0,"y":0.0,"z":0.0,"w":1.0}},
+      "merge_policy":"unknown iff both cells are unknown; occupied if either known cell is occupied; otherwise a known cell is free",
+      "unknown_policy":"out-of-map samples count as unknown; a peer unknown does not erase a known free or occupied cell",
+      "alignment_frame":"robot1/map"}
+    return occupancy,metadata
+
+def _frontend_handoff_epoch(sources,origins):
+    accepted=[]
+    for robot,source in sources.items():
+        path=source["observer"].parent/"frontend"/f"{robot}_unknown_pose_frontend.json"
+        try:data=json.loads(path.read_text(encoding="utf-8"))
+        except (OSError,ValueError,json.JSONDecodeError):continue
+        if not data.get("accepted"):continue
+        hypothesis=data.get("accepted_hypothesis",{}) or {}
+        value=data.get("accepted_ros_time_s",hypothesis.get("accepted_ros_time_s"))
+        try:ros_time=float(value)
+        except (TypeError,ValueError):continue
+        start=utc(source["manifest"]["utc_start_time"])
+        if start is not None:accepted.append(start.timestamp()+ros_time-origins[robot])
+    return min(accepted) if accepted else None
+
+def _map_record_stamp_s(value):
+    if not isinstance(value,dict): return None
+    if value.get("timestamp_ns") is not None:
+        try:return int(value["timestamp_ns"])/1e9
+        except (TypeError,ValueError):return None
+    stamp=value.get("timestamp")
+    if isinstance(stamp,dict):
+        try:return int(stamp["sec"])+int(stamp.get("nanosec",0))*1e-9
+        except (KeyError,TypeError,ValueError):return None
+    try:return float(value.get("timestamp_s"))
+    except (TypeError,ValueError):return None
+
+def _base_registration_snapshot_id(value):
+    value=str(value or "").split("-witness-",1)[0]
+    return value if re.fullmatch(r"robot[12]-full-map-\d{8}-[0-9a-fA-F]{12,}",value) else ""
+
+def _registration_snapshot_owner(value):
+    match=re.match(r"^(robot[12])-full-map-\d{8}-[0-9a-fA-F]{12,}$",
+                   str(value or "").split("-witness-",1)[0])
+    return match.group(1) if match else None
+
+def _registration_input_snapshot_pair(sources):
+    expected=None
+    stamp_pairs=[]
+    for robot in ("robot1","robot2"):
+        path=sources[robot]["observer"].parent/"frontend"/f"{robot}_unknown_pose_frontend.json"
+        try:data=json.loads(path.read_text(encoding="utf-8"))
+        except (OSError,ValueError,json.JSONDecodeError):
+            continue
+        hypothesis=data.get("accepted_hypothesis") or {}
+        source_id=(_base_registration_snapshot_id(
+            hypothesis.get("stationary_canonical_source_snapshot_id"))
+            or _base_registration_snapshot_id(hypothesis.get("source_keyframe_id")))
+        target_id=(_base_registration_snapshot_id(
+            hypothesis.get("stationary_canonical_target_snapshot_id"))
+            or _base_registration_snapshot_id(hypothesis.get("target_keyframe_id")))
+        source_owner=_registration_snapshot_owner(source_id)
+        target_owner=_registration_snapshot_owner(target_id)
+        if not source_owner or not target_owner or source_owner==target_owner:
+            continue
+        pair={source_owner:source_id,target_owner:target_id}
+        if expected is not None and pair!=expected:
+            return None,"the two frontend records identify different registration map snapshots"
+        expected=pair
+        diagnostics=data.get("diagnostics") or {}
+        matches=set()
+        for event in diagnostics.get("protocol_events",[]):
+            if event.get("event")!="FULL_MAP_REGISTRATION_SUBMITTED":
+                continue
+            event_source=_base_registration_snapshot_id(event.get("source_snapshot_id"))
+            event_target=_base_registration_snapshot_id(event.get("target_snapshot_id"))
+            try:
+                source_ns=int(event["source_timestamp_ns"])
+                target_ns=int(event["target_timestamp_ns"])
+            except (KeyError,TypeError,ValueError):
+                continue
+            if event_source==pair.get("robot1") and event_target==pair.get("robot2"):
+                matches.add((source_ns,target_ns))
+            elif event_source==pair.get("robot2") and event_target==pair.get("robot1"):
+                matches.add((target_ns,source_ns))
+        if len(matches)>1:
+            return None,f"{robot} has ambiguous registration submission timestamps for the accepted snapshots"
+        if matches:
+            stamp_pairs.extend(matches)
+    if expected is None:
+        return None,"accepted frontend records do not identify full-map registration snapshots"
+    if not stamp_pairs:
+        return None,"no registration submission matches the accepted full-map snapshot IDs"
+    if len(set(stamp_pairs))!=1:
+        return None,"frontend records disagree on the registration input map timestamps"
+    source_ns,target_ns=next(iter(stamp_pairs))
+    return {
+        "robot1":{"snapshot_id":expected["robot1"],"timestamp_ns":source_ns,
+                  "frame_id":"robot1/map"},
+        "robot2":{"snapshot_id":expected["robot2"],"timestamp_ns":target_ns,
+                  "frame_id":"robot2/map"}}, ""
+
+def _exact_registration_input_map(entries, input_record):
+    expected_ns=int(input_record["timestamp_ns"])
+    expected_frame=str(input_record["frame_id"]).strip("/")
+    choices=[]
+    for path,meta,grid in entries:
+        if str(meta.get("frame_id","")).strip("/")!=expected_frame:
+            continue
+        try:
+            actual_ns=(int(meta["header_stamp_ns"])
+                       if meta.get("header_stamp_ns") is not None
+                       else int(round(float(meta["header_stamp_s"])*1e9)))
+        except (KeyError,TypeError,ValueError):
+            continue
+        delta_ns=abs(actual_ns-expected_ns)
+        if delta_ns<=5_000_000:
+            choices.append((delta_ns,path,meta,grid,actual_ns))
+    if not choices:
+        return None,"the exact registration-input map was not recorded"
+    choices.sort(key=lambda item:(item[0],str(item[1])))
+    if len(choices)>1 and choices[0][0]==choices[1][0]:
+        return None,"multiple recorded maps are equally close to the registration input timestamp"
+    delta_ns,path,meta,grid,actual_ns=choices[0]
+    return (delta_ns/1e9,path,meta,grid,actual_ns),""
+
+def _map_only_fit(sources, local_maps, origins, alignment):
+    del origins
+    source_frame=str(alignment.get("source_map","")).strip("/")
+    target_frame=str(alignment.get("target_map","")).strip("/")
+    if source_frame and target_frame and "/" in source_frame and "/" in target_frame:
+        source_robot,target_robot=source_frame.split("/",1)[0],target_frame.split("/",1)[0]
+    else:
+        direction=alignment.get("resolved_direction",("robot1","robot2"))
+        if not isinstance(direction,(list,tuple)) or len(direction)!=2:
+            direction=("robot1","robot2")
+        source_robot,target_robot=map(str,direction)
+    if source_robot not in ("robot1","robot2") or target_robot not in ("robot1","robot2"):
+        return {"status":"unavailable","reason":"accepted transform has unknown map owners"}
+    records,error=_registration_input_snapshot_pair(sources)
+    if records is None:
+        return {"status":"unavailable","reason":error}
+    source_input=records[source_robot]
+    target_input=records[target_robot]
+    source_choice,error=_exact_registration_input_map(
+        local_maps.get(source_robot,()),source_input)
+    if source_choice is None:
+        return {"status":"unavailable","reason":f"{source_robot}: {error}",
+            "source_map_snapshot_id":source_input["snapshot_id"],
+            "source_map_expected_stamp_ns":source_input["timestamp_ns"]}
+    target_choice,error=_exact_registration_input_map(
+        local_maps.get(target_robot,()),target_input)
+    if target_choice is None:
+        return {"status":"unavailable","reason":f"{target_robot}: {error}",
+            "target_map_snapshot_id":target_input["snapshot_id"],
+            "target_map_expected_stamp_ns":target_input["timestamp_ns"]}
+    source_delta,source_path,source_meta,source_grid,source_ns=source_choice
+    target_delta,target_path,target_meta,target_grid,target_ns=target_choice
+    fit=estimate_occupancy_map_alignment(
+        source_grid,source_meta,target_grid,target_meta,
+        alignment["source_to_target"])
+    fit.update({"source_robot":source_robot,"target_robot":target_robot,
+        "source_map_stamp_ns":source_ns,"target_map_stamp_ns":target_ns,
+        "source_map_delta_s":source_delta,"target_map_delta_s":target_delta,
+        "source_map_snapshot_id":source_input["snapshot_id"],
+        "target_map_snapshot_id":target_input["snapshot_id"],
+        "source_map_expected_stamp_ns":source_input["timestamp_ns"],
+        "target_map_expected_stamp_ns":target_input["timestamp_ns"],
+        "map_fit_time_basis":"exact maps submitted to full-map registration",
+        "source_map_file":source_path.name,"target_map_file":target_path.name})
+    return fit
+
+def pair_preflight(sources):
+    ok,reason=pair_manifest_check(sources["robot1"],sources["robot2"])
+    if not ok: return False,reason,{}
+    origins,skews,local_maps={}, {}, {}
+    for robot,source in sources.items():
+        start=utc(source["manifest"].get("utc_start_time"))
+        origin=ros_origin(source["observer"],robot)
+        if start is None or origin is None: return False,f"{robot} has no usable ROS/elapsed clock relation",{}
+        origins[robot]=origin
+        skews[robot]=origin-start.timestamp()
+        local_maps[robot]=maps_for_topic(
+            source["observer"],f"/{robot}/map",f"{robot}/map")
+    skew=abs(skews["robot1"]-skews["robot2"])
+    if skew>3.0: return False,f"Pi clock offsets differ by {skew:.2f}s",{}
+    native_maps={robot:shared_maps(source["observer"]) for robot,source in sources.items()}
+    native_tf={robot:shared_tf_count(source["observer"],robot)>0 for robot,source in sources.items()}
+    canonical_owner=None;alignment=None
+    if all(native_maps[r] and native_tf[r] for r in ("robot1","robot2")):
+        maps=native_maps
+        coordinate_mode="recorded_shared_map"
+        alignment,_=_accepted_initial_relative_pose(sources)
+    else:
+        alignment,error=_accepted_initial_relative_pose(sources)
+        if alignment is None: return False,error,{}
+        for robot in ("robot1","robot2"):
+            if local_map_odom_tf_count(sources[robot]["observer"],robot)==0:
+                return False,f"{robot} has neither shared-map TF nor local map-to-odom TF",{}
+        owner_entries=maps_for_topic(
+            sources["robot1"]["observer"],"/robot1/shared_map","robot1/map")
+        if not owner_entries:
+            return False,"Robot 1 recorded no fused /robot1/shared_map snapshots in robot1/map",{}
+        canonical_entries=[]
+        for path,meta,grid in owner_entries:
+            stamp=float(meta.get("header_stamp_s",0) or 0)
+            if stamp and stamp+1e-6<alignment["accepted_utc_s"]: continue
+            normalized=dict(meta)
+            normalized["source_frame_id"]=normalized.get("frame_id","robot1/map")
+            normalized["frame_id"]="shared_map"
+            normalized["canonicalized_by"]="accepted_initial_relative_pose_with_robot1_fused_shared_map"
+            canonical_entries.append((path,normalized,grid))
+        if not canonical_entries:
+            return False,"Robot 1 fused shared-map snapshots do not follow the accepted transform",{}
+        maps={"robot1":canonical_entries,"robot2":[]}
+        canonical_owner="robot1"
+        coordinate_mode="accepted_initial_relative_pose_robot1_fused_map"
+    all_maps=[entry for values in maps.values() for entry in values]
+    if not all_maps: return False,"neither run has usable common-frame map grids",{}
+    resolutions=[float(meta.get("resolution",0)) for _,meta,_ in all_maps]
+    if any(x<=0 for x in resolutions) or max(resolutions)-min(resolutions)>1e-6:
+        return False,"common-frame map resolutions are invalid or different",{}
+    base=min(utc(s["manifest"]["utc_start_time"]).timestamp() for s in sources.values())
+    result={"origins":origins,"maps":maps,"local_maps":local_maps,
+        "base_epoch":base,"clock_skew_s":skew,"coordinate_mode":coordinate_mode,
+        "canonical_shared_map_owner":canonical_owner}
+    if alignment and canonical_owner=="robot1":
+        fused_epochs=[]
+        for path,meta,grid in maps["robot1"]:
+            start=utc(sources["robot1"]["manifest"]["utc_start_time"]).timestamp()
+            try:local=float(meta.get("received_wall_elapsed_s"))
+            except (TypeError,ValueError):local=float(meta["header_stamp_s"])-origins["robot1"]
+            fused_epochs.append(start+local)
+        frontend_epoch=_frontend_handoff_epoch(sources,origins)
+        if fused_epochs:
+            # Stop the synthetic display at the first already-recorded fused-map snapshot.
+            cutoff=min(min(fused_epochs),frontend_epoch) if frontend_epoch is not None else min(fused_epochs)
+            result["pre_handoff_map_cutoff_epoch_s"]=cutoff
+            result["pre_handoff_map_cutoff_elapsed_s"]=cutoff-base
+        if frontend_epoch is not None:
+            result["visual_handoff_epoch_s"]=frontend_epoch
+            result["visual_handoff_elapsed_s"]=frontend_epoch-base
+    if alignment:
+        map_fit=_map_only_fit(sources,local_maps,origins,alignment)
+        result["map_only_fit"]=map_fit
+        alignment["map_only_fit"]=map_fit
+        robot2_to_common=_inverse_se2(alignment["source_to_target"])
+        # Retain the native shared-map TF path when both runs recorded it.
+        # The accepted transform here is only an independent map-fit check.
+        if coordinate_mode!="recorded_shared_map":
+            result["relative_map_alignment"]=alignment
+            result["robot2_to_shared_map"]=robot2_to_common
+        result["coordinate_alignment"]={
+            "mode":coordinate_mode,"canonical_frame":"robot1/map (aliased as shared_map)",
+            "map_source":(
+                "Recorded Robot 1 and Robot 2 shared maps in their native common frame"
+                if coordinate_mode=="recorded_shared_map" else
+                "Pre-handoff: cellwise aligned /robot1/map + /robot2/map; after transition: recorded Robot 1 /robot1/shared_map"),
+            "relative_pose_source":alignment.get("record_source", "paired accepted relative-pose records"),
+            "relative_pose_source_map":alignment["source_map"],
+            "relative_pose_target_map":alignment["target_map"],
+            "source_to_target":list(alignment["source_to_target"]),
+            "map_only_fit":map_fit,
+            "recorded_direction":list(alignment.get("recorded_direction", ("robot1", "robot2"))),
+            "resolved_direction":list(alignment.get("resolved_direction", ("robot1", "robot2"))),
+            "direction_resolution_basis":alignment.get("direction_resolution_basis", ["paired relative-pose records"]),
+            "direction_metadata_conflicts":alignment.get("direction_metadata_conflicts", []),
+            "recorded_transform_se2":list(alignment.get("recorded_transform_se2", alignment["source_to_target"])),
+            "accepted_utc_times_s":alignment.get("accepted_utc_times_s", [alignment["accepted_utc_s"]]),
+            "robot2_map_to_shared_map":(
+                None if coordinate_mode=="recorded_shared_map" else list(robot2_to_common)),
+            "accepted_utc_s":alignment["accepted_utc_s"],
+            "evidence_set_hash":alignment["evidence_set_hash"],
+            "robot2_pose_transform":(
+                "recorded shared_map<-robot2/odom TF"
+                if coordinate_mode=="recorded_shared_map" else
+                "inverse accepted map transform composed with recorded robot2/map->robot2/odom TF"),
+            "robot2_overlay_transform":(
+                "not applied; both recorded shared maps already use the native common frame"
+                if coordinate_mode=="recorded_shared_map" else
+                "inverse accepted map transform applied to robot2/map coordinates"),
+            "pre_handoff_map_merge":(
+                "not synthesized; recorded shared-map snapshots are used"
+                if coordinate_mode=="recorded_shared_map" else
+                "unknown only if both are unknown; occupied if either known cell is occupied; otherwise any known free cell remains free"),
+            "pre_handoff_map_cutoff_elapsed_s":result.get("pre_handoff_map_cutoff_elapsed_s"),
+            "visual_handoff_elapsed_s":result.get("visual_handoff_elapsed_s")}
+    return True,reason,result
+
+
+def write_csv(path,fields,rows):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with path.open("w",newline="",encoding="utf-8") as stream:
+        writer=csv.DictWriter(stream,fieldnames=fields,extrasaction="ignore")
+        writer.writeheader(); writer.writerows(rows)
+
+def merge_timeseries(out,robot,source,base):
+    src=source["observer"]/f"{robot}_timeseries.csv"
+    offset=utc(source["manifest"]["utc_start_time"]).timestamp()-base
+    rows=[]
+    with src.open(newline="",encoding="utf-8",errors="replace") as stream:
+        reader=csv.DictReader(stream); fields=reader.fieldnames or []
+        for row in reader:
+            try: elapsed=float(row["elapsed_s"])+offset
+            except (KeyError,TypeError,ValueError): continue
+            row["elapsed_s"]=f"{elapsed:.9f}"
+            if row.get("wall_elapsed_s"):
+                try: row["wall_elapsed_s"]=f"{float(row['wall_elapsed_s'])+offset:.9f}"
+                except ValueError: pass
+            common=base+elapsed
+            sec=math.floor(common); nsec=int(round((common-sec)*1e9))
+            if nsec>=1_000_000_000: sec+=1; nsec-=1_000_000_000
+            if "ros_time_sec" in row: row["ros_time_sec"]=str(sec)
+            if "ros_time_nanosec" in row: row["ros_time_nanosec"]=str(nsec)
+            rows.append(row)
+    write_csv(out/f"{robot}_timeseries.csv",fields,rows)
+
+def _transform_xy(point,pose):
+    x,y=map(float,point);tx,ty,theta=pose;c=math.cos(theta);q=math.sin(theta)
+    return [tx+c*x-q*y,ty+q*x+c*y]
+
+def _transform_bounds(bounds,pose):
+    if not isinstance(bounds,(list,tuple)) or len(bounds)!=4:return bounds
+    x0,y0,x1,y1=map(float,bounds)
+    pts=[_transform_xy((x,y),pose) for x,y in ((x0,y0),(x0,y1),(x1,y0),(x1,y1))]
+    return [min(p[0] for p in pts),min(p[1] for p in pts),
+            max(p[0] for p in pts),max(p[1] for p in pts)]
+
+def _transform_xy_fields(item,pose):
+    for xkey,ykey in (("active_goal_x","active_goal_y"),("goal_x","goal_y")):
+        try:
+            if xkey=="active_goal_x" and not item.get("active_goal_pose_valid"): continue
+            if item.get(xkey) in (None,"") or item.get(ykey) in (None,""): continue
+            item[xkey],item[ykey]=_transform_xy((item[xkey],item[ykey]),pose)
+        except (TypeError,ValueError): pass
+    for key in ("centroid","approach","center","goal"):
+        value=item.get(key)
+        if isinstance(value,(list,tuple)) and len(value)>=2:
+            transformed=_transform_xy(value[:2],pose)
+            item[key]=transformed+list(value[2:])
+    for key in ("bounds","bbox"):
+        if key in item:item[key]=_transform_bounds(item[key],pose)
+    if isinstance(item.get("goal_yaw"),(int,float)):
+        item["goal_yaw"]=_angle(float(item["goal_yaw"])+pose[2])
+    samples=item.get("path_samples")
+    if isinstance(samples,list):
+        item["path_samples"]=[_transform_xy(p,pose) if isinstance(p,(list,tuple)) and len(p)>=2 else p for p in samples]
+    for group in item.get("bids",[]) or []:
+        if isinstance(group,dict): _transform_xy_fields(group,pose)
+    for candidate in item.get("candidates",[]) or []:
+        if isinstance(candidate,dict): _transform_xy_fields(candidate,pose)
+    return item
+
+def _transform_frontier_regions(item,pose):
+    origin=item.get("origin")
+    if isinstance(origin,(list,tuple)) and len(origin)>=3:
+        xy=_transform_xy(origin[:2],pose)
+        item["origin"]=[xy[0],xy[1],_angle(float(origin[2])+pose[2])]
+    for region in item.get("regions",[]) or []:
+        if isinstance(region,dict): _transform_xy_fields(region,pose)
+    item["coordinate_frame"]="shared_map"
+    return item
+
+def merge_jsonl(out,sources,base,preflight=None):
+    events,frontiers,map_receipts=[],[],[]
+    overlay_pose=(preflight or {}).get("robot2_to_shared_map")
+    for robot,source in sources.items():
+        start=utc(source["manifest"]["utc_start_time"]).timestamp()
+        offset=start-base
+        origin=(preflight or {}).get("origins",{}).get(robot)
+        obs=source["observer"]
+        event_path=obs/"events.jsonl"
+        if not event_path.is_file(): event_path=obs/"goal_decision_ledger.jsonl"
+        if event_path.is_file():
+            with event_path.open(encoding="utf-8",errors="replace") as stream:
+                for line in stream:
+                    try: item=json.loads(line)
+                    except json.JSONDecodeError: continue
+                    owner=item.get("robot_id")
+                    if owner in ("robot1","robot2") and owner!=robot: continue
+                    try:
+                        if item.get("elapsed_s") is not None: item["elapsed_s"]=float(item["elapsed_s"])+offset
+                        if item.get("wall_elapsed_s") is not None: item["wall_elapsed_s"]=float(item["wall_elapsed_s"])+offset
+                    except (TypeError,ValueError): continue
+                    if robot=="robot2" and overlay_pose and item.get("frame_id","").strip("/") not in ("shared_map","robot1/map"):
+                        _transform_xy_fields(item,overlay_pose)
+                        item["frame_id"]="shared_map"
+                    events.append(item)
+        receipt_path=obs/"map_receipts.jsonl"
+        if receipt_path.is_file():
+            with receipt_path.open(encoding="utf-8",errors="replace") as stream:
+                for line in stream:
+                    try:item=json.loads(line)
+                    except json.JSONDecodeError:continue
+                    if item.get("robot_id") not in (None,robot):continue
+                    try:
+                        for key in ("elapsed_s","wall_elapsed_s","received_wall_elapsed_s"):
+                            if item.get(key) is not None:item[key]=float(item[key])+offset
+                        for key in ("header_stamp_s","received_ros_time_s"):
+                            value=item.get(key)
+                            if value is not None and origin is not None:
+                                item[key]=start+float(value)-origin
+                    except (TypeError,ValueError):continue
+                    map_receipts.append(item)
+        fp=obs/"frontier_regions.jsonl"
+        if fp.is_file():
+            with fp.open(encoding="utf-8",errors="replace") as stream:
+                for line in stream:
+                    try: item=json.loads(line)
+                    except json.JSONDecodeError: continue
+                    owner=item.get("capture_robot")
+                    if owner in ("robot1","robot2") and owner!=robot: continue
+                    try:
+                        if item.get("capture_elapsed_s") is not None:
+                            item["capture_elapsed_s"]=float(item["capture_elapsed_s"])+offset
+                    except (TypeError,ValueError): continue
+                    if robot=="robot2" and overlay_pose:
+                        _transform_frontier_regions(item,overlay_pose)
+                    frontiers.append(item)
+    events.sort(key=lambda x:(float(x.get("elapsed_s") or 0),int(x.get("event_sequence") or 0)))
+    frontiers.sort(key=lambda x:float(x.get("capture_elapsed_s") or 0))
+    for name,rows in (("events.jsonl",events),("frontier_regions.jsonl",frontiers),
+                      ("map_receipts.jsonl",map_receipts)):
+        with (out/name).open("w",encoding="utf-8") as stream:
+            for row in rows: stream.write(json.dumps(row,separators=(",",":"))+"\n")
+
+
+
+def merge_transforms(out,sources,origins,preflight=None):
+    rows=[]; fields=["target_frame","source_frame","available","query_ros_time_s",
+        "query_wall_elapsed_s","translation_x","translation_y","translation_z",
+        "rotation_x","rotation_y","rotation_z","rotation_w"]
+    alignment=(preflight or {}).get("relative_map_alignment")
+    if alignment:
+        robot2_to_shared=(preflight or {}).get("robot2_to_shared_map")
+        for robot,source in sources.items():
+            path=source["observer"]/"forensic"/"transforms.csv"
+            if not path.is_file():continue
+            start=utc(source["manifest"]["utc_start_time"]).timestamp()
+            with path.open(newline="",encoding="utf-8",errors="replace") as stream:
+                local_rows=list(csv.DictReader(stream))
+            for row in local_rows:
+                if (str(row.get("target_frame","")).strip("/")!=f"{robot}/map"
+                        or str(row.get("source_frame","")).strip("/")!=f"{robot}/odom"
+                        or str(row.get("available","")).lower()!="true"):continue
+                try:
+                    local_yaw=2.0*math.atan2(float(row["rotation_z"]),float(row["rotation_w"]))
+                    local=(float(row["translation_x"]),float(row["translation_y"]),local_yaw)
+                    pose=local if robot=="robot1" else _compose_se2(robot2_to_shared,local)
+                    qwall=float(row["query_wall_elapsed_s"])
+                except (KeyError,TypeError,ValueError):continue
+                rows.append({"target_frame":"shared_map","source_frame":f"{robot}/odom",
+                    "available":"True","query_ros_time_s":f"{start+qwall:.9f}",
+                    "query_wall_elapsed_s":f"{qwall:.9f}","translation_x":pose[0],
+                    "translation_y":pose[1],"translation_z":row.get("translation_z",0.0),
+                    "rotation_x":0.0,"rotation_y":0.0,
+                    "rotation_z":math.sin(pose[2]/2.0),"rotation_w":math.cos(pose[2]/2.0)})
+        if not any(row["source_frame"]=="robot1/odom" for row in rows):
+            raise RuntimeError("accepted-map alignment has no robot1/map->robot1/odom TF")
+        if not any(row["source_frame"]=="robot2/odom" for row in rows):
+            raise RuntimeError("accepted-map alignment has no robot2/map->robot2/odom TF")
+    else:
+        for robot,source in sources.items():
+            path=source["observer"]/"forensic"/"transforms.csv"
+            if not path.is_file(): continue
+            with path.open(newline="",encoding="utf-8",errors="replace") as stream:
+                reader=csv.DictReader(stream)
+                for row in reader:
+                    target=str(row.get("target_frame","")).strip("/")
+                    frame_source=str(row.get("source_frame","")).strip("/")
+                    if (target!="shared_map"
+                        or frame_source not in (f"{robot}/odom",f"{robot}/map")
+                        or str(row.get("available","")).lower()!="true"):continue
+                    try:
+                        start=utc(source["manifest"]["utc_start_time"]).timestamp()
+                        qwall=float(row["query_wall_elapsed_s"])
+                        row["query_ros_time_s"]=f"{start+qwall:.9f}"
+                    except (KeyError,TypeError,ValueError):
+                        try:
+                            start=utc(source["manifest"]["utc_start_time"]).timestamp()
+                            row["query_ros_time_s"]=f"{start+float(row['query_ros_time_s'])-origins[robot]:.9f}"
+                        except (KeyError,TypeError,ValueError): continue
+                    rows.append(row)
+    if not rows: raise RuntimeError("no shared-map transforms survived")
+    write_csv(out/"forensic"/"transforms.csv",fields,rows)
+
+
+def _map_stamp(meta,source,preflight,robot):
+    start=utc(source["manifest"]["utc_start_time"]).timestamp()
+    try: local=float(meta.get("received_wall_elapsed_s"))
+    except (TypeError,ValueError): local=float(meta["header_stamp_s"])-preflight["origins"][robot]
+    return start+local,(start-preflight["base_epoch"])+local
+
+def write_map(path,grid,meta,stamp,elapsed,robot,final=False):
+    meta=dict(meta)
+    meta["header_stamp_s"]=stamp
+    meta["header_stamp"]=f"{stamp:.9f}"
+    meta["received_ros_time_s"]=stamp
+    meta["received_wall_elapsed_s"]=elapsed
+    meta["snapshot_kind"]="final" if final else "snapshot"
+    meta["robot_id"]=robot
+    path.parent.mkdir(parents=True,exist_ok=True)
+    np.savez_compressed(path,occupancy=np.asarray(grid,dtype=np.int8),
+        metadata_json=np.asarray(json.dumps(meta,separators=(",",":"))))
+
+def _pre_handoff_map_snapshots(sources,preflight):
+    cutoff=preflight.get("pre_handoff_map_cutoff_epoch_s")
+    transform=preflight.get("robot2_to_shared_map")
+    if cutoff is None or transform is None:return []
+    timed={}
+    for robot in ("robot1","robot2"):
+        source=sources[robot];start=utc(source["manifest"]["utc_start_time"]).timestamp()
+        rows=[]
+        for path,meta,grid in preflight["local_maps"].get(robot,[]):
+            try:local=float(meta.get("received_wall_elapsed_s"))
+            except (TypeError,ValueError):
+                try:local=float(meta["header_stamp_s"])-preflight["origins"][robot]
+                except (KeyError,TypeError,ValueError):continue
+            stamp=start+local
+            if stamp<cutoff:rows.append((stamp,path,meta,grid))
+        rows.sort(key=lambda row:row[0]);timed[robot]=rows
+    if not timed["robot1"] or not timed["robot2"]:return []
+    first_available=max(timed["robot1"][0][0],timed["robot2"][0][0])
+    if first_available>=cutoff:return []
+    update_times={first_available}
+    update_times.update(stamp for robot in timed for stamp,_,_,_ in timed[robot]
+                        if first_available<stamp<cutoff)
+    # Map timestamps are deduplicated to microseconds later. Keep the final
+    # synthetic sample in the preceding microsecond so the recorded fused
+    # snapshot remains the winner at the transition.
+    last_time=(math.ceil(cutoff*1_000_000.0)-1)/1_000_000.0
+    if last_time>=first_available:update_times.add(last_time)
+    result=[];selected={"robot1":0,"robot2":0}
+    for index,stamp in enumerate(sorted(update_times)):
+        entries={}
+        for robot in ("robot1","robot2"):
+            while (selected[robot]+1<len(timed[robot])
+                   and timed[robot][selected[robot]+1][0]<=stamp):selected[robot]+=1
+            _,path,meta,grid=timed[robot][selected[robot]]
+            entries[robot]=(path,meta,grid)
+        grid,meta=_compose_binary_maps(
+            entries["robot1"],entries["robot2"],transform)
+        meta.update({"header_stamp_s":stamp,"received_wall_elapsed_s":stamp-preflight["base_epoch"],
+            "snapshot_kind":"snapshot","robot_id":"robot_pair",
+            "source_robot1_map":entries["robot1"][0].name,
+            "source_robot2_map":entries["robot2"][0].name,
+            "accepted_robot2_to_shared_map":list(transform),
+            "visualization_only_retroactive_alignment":True})
+        fake_path=Path(f"paired_local_overlay_{index:05d}_map.npz")
+        result.append((stamp,"robot1",fake_path,grid,meta,stamp-preflight["base_epoch"]))
+    return result
+
+def merge_maps(out,sources,preflight):
+    directory=out/"forensic"/"maps"
+    directory.mkdir(parents=True,exist_ok=True)
+    snapshots=_pre_handoff_map_snapshots(sources,preflight);all_shared={};seen=set()
+    canonical_owner=preflight.get("canonical_shared_map_owner")
+    for robot,source in sources.items():
+        entries=[]
+        for path,meta,grid in preflight["maps"][robot]:
+            try:stamp,elapsed=_map_stamp(meta,source,preflight,robot)
+            except (KeyError,TypeError,ValueError):continue
+            final=(path.name.endswith("_map_final.npz")
+                or str(meta.get("snapshot_kind","")).lower()=="final")
+            entries.append((stamp,robot,path,grid,meta,elapsed,final))
+        if not entries and not canonical_owner:
+            raise RuntimeError(f"{robot} has no usable shared-map snapshots")
+        all_shared[robot]=entries
+        if entries:
+            for stamp,robot_id,path,grid,meta,elapsed,final in entries:
+                if final:continue
+                key=round(stamp,6)
+                if key not in seen:seen.add(key);snapshots.append((stamp,robot_id,path,grid,meta,elapsed))
+            stamp,robot_id,path,grid,meta,elapsed,final=max(entries,key=lambda item:item[0])
+            write_map(directory/f"{robot}_shared_map_final.npz",grid,meta,stamp,elapsed,robot,True)
+        local_entries=[]
+        for local_path,local_meta,local_grid in preflight["local_maps"].get(robot,[]):
+            try:local_stamp,local_elapsed=_map_stamp(local_meta,source,preflight,robot)
+            except (KeyError,TypeError,ValueError):continue
+            local_entries.append((local_stamp,local_path,local_grid,local_meta,local_elapsed))
+        if local_entries:
+            local_stamp,local_path,local_grid,local_meta,local_elapsed=max(local_entries,key=lambda item:item[0])
+            write_map(directory/f"{robot}_map_final.npz",local_grid,local_meta,local_stamp,local_elapsed,robot,True)
+    if not snapshots:
+        for robot,entries in all_shared.items():
+            if entries:
+                stamp,robot_id,path,grid,meta,elapsed,final=max(entries,key=lambda item:item[0])
+                snapshots.append((stamp,robot_id,path,grid,meta,elapsed))
+    if not snapshots:raise RuntimeError("paired artifact has no common-frame map snapshots")
+    snapshots.sort(key=lambda item:item[0])
+    for i,(stamp,robot,path,grid,meta,elapsed) in enumerate(snapshots):
+        write_map(directory/f"pair_{i:05d}_{robot}_map.npz",grid,meta,stamp,elapsed,robot)
+    stamp,robot,path,grid,meta,elapsed=max(snapshots,key=lambda item:item[0])
+    write_map(directory/"pair_shared_map_map_final.npz",grid,meta,stamp,elapsed,robot,True)
+
+
+def merge_odom(out,sources,origins):
+    fields=[]; rows_by_robot={}
+    for robot,source in sources.items():
+        path=source["observer"]/"forensic"/f"{robot}_odom.csv"
+        if not path.is_file(): continue
+        start=utc(source["manifest"]["utc_start_time"]).timestamp()
+        rows=[]
+        with path.open(newline="",encoding="utf-8",errors="replace") as stream:
+            reader=csv.DictReader(stream)
+            for field in reader.fieldnames or []:
+                if field not in fields: fields.append(field)
+            for row in reader:
+                try: row["header_stamp"]=f"{start+float(row['header_stamp'])-origins[robot]:.9f}"
+                except (KeyError,TypeError,ValueError): continue
+                if row.get("received_ros_time_s"):
+                    try: row["received_ros_time_s"]=f"{start+float(row['received_ros_time_s'])-origins[robot]:.9f}"
+                    except (TypeError,ValueError): pass
+                rows.append(row)
+        rows_by_robot[robot]=rows
+    for robot,rows in rows_by_robot.items():
+        write_csv(out/"forensic"/f"{robot}_odom.csv",fields,rows)
+
+def _write_pair_metadata(artifact,observer,sources,base,preflight=None):
+    ends=[]; statuses=[]; clean=[]
+    for robot,source in sources.items():
+        start=utc(source["manifest"]["utc_start_time"]).timestamp()
+        ends.append(start-base+float(source["manifest"]["elapsed_duration_s"]))
+        clean.append(source["manifest"].get("clean_shutdown"))
+        try: mission=json.loads((source["observer"]/"mission_result.json").read_text(encoding="utf-8"))
+        except (OSError,ValueError): mission={}
+        statuses.append(str(mission.get("mission_status","")).upper())
+    end_s=max(ends,default=0.0)
+    complete=(len(statuses)==2 and all(status=="COMPLETE" for status in statuses))
+    run_id=artifact.name
+    status="COMPLETE" if complete else "INCOMPLETE"
+    reason="both robot runs reported completion" if complete else "one or both robot runs did not report completion"
+    manifest={"run_id":run_id,"hostname":"robot_pair",
+      "utc_start_time":dt.datetime.fromtimestamp(base,dt.timezone.utc).isoformat().replace("+00:00","Z"),
+      "elapsed_duration_s":end_s,"experiment_condition":"paired_physical_robot_runs",
+      "world_profile":"physical_robot_pair",
+      "paired_source_run_ids":{robot:source["run_id"] for robot,source in sources.items()},
+      "clean_shutdown":all(value is True for value in clean) if clean and all(value is not None for value in clean) else None,
+      "coordinate_alignment":(preflight or {}).get("coordinate_alignment")}
+    summary={"run":{"run_id":run_id,"end_s":end_s},
+      "mission":{"terminal":complete,"terminal_reason":reason},
+      "mission_completion_time_s":end_s if complete else None,"coordination":{}}
+    mission={"mission_status":status,"terminal_reason":reason,
+      "terminal_time_s":end_s if complete else None,"simulated_duration_s":end_s,
+      "remaining_counts_availability_reason":"not combined from independent physical run summaries"}
+    (observer/"run_manifest.json").write_text(json.dumps(manifest,indent=2),encoding="utf-8")
+    (observer/"summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+    (observer/"mission_result.json").write_text(json.dumps(mission,indent=2),encoding="utf-8")
+    (observer/"artifact_finalization.json").write_text(json.dumps(
+      {"complete":True,"status":"COMPLETE","source_artifacts_finalized":True},indent=2),encoding="utf-8")
+    (artifact/"fast_trial_summary.json").write_text(json.dumps(
+      {"run_id":run_id,"simulation_end_time_s":end_s,"simulation_horizon_s":end_s,
+       "simulation_start_time_s":0.0,"world_profile":"physical_robot_pair",
+       "termination_reason":"SOURCE_ARTIFACTS_FINALIZED"},indent=2),encoding="utf-8")
+
+def merge_frontend(observer_out,sources,base,origins):
+    dest=observer_out/"frontend"; dest.mkdir(parents=True,exist_ok=True)
+    for robot,source in sources.items():
+        src=source["observer"].parent/"frontend"
+        if not src.is_dir(): continue
+        start=utc(source["manifest"]["utc_start_time"]).timestamp()
+        offset=start-base
+        for path in src.glob("*.json"):
+            try: item=json.loads(path.read_text(encoding="utf-8"))
+            except (OSError,ValueError,json.JSONDecodeError): continue
+            try:
+                accepted=float(item["accepted_ros_time_s"])
+                item["accepted_ros_time_s"]=base+offset+accepted-origins[robot]
+            except (KeyError,TypeError,ValueError): pass
+            name=path.name if path.name.startswith(robot+"_") else f"{robot}_{path.name}"
+            (dest/name).write_text(json.dumps(item,indent=2),encoding="utf-8")
+
+def _receiver_handoff_epoch(source, robot, origin):
+    path=source["observer"].parent/"frontend"/f"{robot}_unknown_pose_frontend.json"
+    try:data=json.loads(path.read_text(encoding="utf-8"))
+    except (OSError,ValueError,json.JSONDecodeError):return None
+    if not data.get("accepted"):return None
+    hypothesis=data.get("accepted_hypothesis",{}) or {}
+    value=data.get("accepted_ros_time_s",hypothesis.get("accepted_ros_time_s"))
+    try:accepted=float(value)
+    except (TypeError,ValueError):return None
+    start=utc(source["manifest"].get("utc_start_time"))
+    return start.timestamp()+accepted-origin if start is not None and origin is not None else None
+
+def write_map_sharing_gaps(observer, sources, base_epoch, origins=None):
+    from robot_pair_map_gaps import GAP_THRESHOLD_S
+    records={}
+    origins=origins or {r:ros_origin(src["observer"],r) for r,src in sources.items()}
+    for robot in ("robot1","robot2"):
+        source=sources.get(robot)
+        if source is None:
+            records[robot]={"handoff_s":None,"receipt_s":None,
+                "threshold_s":GAP_THRESHOLD_S,"record_end_s":None}
+            continue
+        rec=source.get("record",{})
+        receipt_epochs=rec.get("peer_map_receipt_epoch_s")
+        handoff_epoch=_receiver_handoff_epoch(source,robot,origins.get(robot))
+        start=utc(source["manifest"].get("utc_start_time"))
+        try:end_epoch=start.timestamp()+float(source["manifest"]["elapsed_duration_s"])
+        except (AttributeError,KeyError,TypeError,ValueError):end_epoch=None
+        records[robot]={
+            "handoff_s":handoff_epoch-base_epoch if handoff_epoch is not None else None,
+            "receipt_s":sorted(float(x)-base_epoch for x in receipt_epochs) if receipt_epochs is not None else None,
+            "threshold_s":GAP_THRESHOLD_S,
+            "record_end_s":end_epoch-base_epoch if end_epoch is not None else None}
+    observer.mkdir(parents=True,exist_ok=True)
+    (observer/"map_sharing_gaps.json").write_text(json.dumps(records,indent=2),encoding="utf-8")
+
+def build_paired_campaign(work,sources,preflight,stamp):
+    campaign=work/"paired_campaign"
+    artifact=campaign/f"fast_trial_physical_pair_{stamp}"
+    observer=artifact/"observer"/"physical_pair"
+    observer.mkdir(parents=True,exist_ok=True)
+    base=preflight["base_epoch"]; origins=preflight["origins"]
+    for robot,source in sources.items(): merge_timeseries(observer,robot,source,base)
+    merge_jsonl(observer,sources,base,preflight)
+    merge_transforms(observer,sources,origins,preflight)
+    merge_odom(observer,sources,origins)
+    merge_maps(observer,sources,preflight)
+    merge_frontend(observer.parent,sources,base,origins)
+    _write_pair_metadata(artifact,observer,sources,base,preflight)
+    return artifact
+
+def _report_generator():
+    package_root=WORKSPACE/"src/my_epuck_project"
+    if str(package_root) not in sys.path: sys.path.insert(0,str(package_root))
+    spec=importlib.util.spec_from_file_location("robot_pair_offline_report",REPORT_TOOL)
+    if spec is None or spec.loader is None: raise RuntimeError(f"report tool unavailable: {REPORT_TOOL}")
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+def _solo_map_images(source,output_dir):
+    package_root=WORKSPACE/"src/my_epuck_project"
+    if str(package_root) not in sys.path: sys.path.insert(0,str(package_root))
+    from my_epuck_project.occupancy_map_comparison import load_map
+    from my_epuck_project.cooperative_map_png_export import (
+        OWNERSHIP_BOTH_RGB,OWNERSHIP_ROBOT1_RGB,OWNERSHIP_ROBOT2_RGB,
+        OWNERSHIP_UNKNOWN_RGB,load_final_shared_poses,load_local_map_paths,
+        load_local_map_poses,load_shared_map_paths,render_map_with_paths,
+        render_map_with_poses,write_rgb_png)
+    observer=source["observer"]; robot=source["robot"]
+    maps=maps_for_frame(observer,f"{robot}/map")
+    frame=f"{robot}/map"
+    if not maps:
+        maps=shared_maps(observer); frame="shared_map"
+    if not maps:
+        names=("exploration_ownership_map.png","final_merged_map.png",
+               "final_merged_map_with_paths.png")
+        return {"status":"unavailable","reason":"no saved map for the selected robot",
+          "files":{name:{"available":False,"reason":"no saved map"} for name in names}}
+    selected=max(maps,key=lambda item:(
+        str(item[1].get("snapshot_kind","")).lower()=="final",
+        float(item[1].get("header_stamp_s",item[1].get("received_ros_time_s",0)) or 0)))
+    map_data=load_map(selected[0])
+    if frame=="shared_map":
+        poses=load_final_shared_poses(observer)
+        paths=load_shared_map_paths(observer)
+    else:
+        poses=load_local_map_poses(observer)
+        paths=load_local_map_paths(observer)
+    poses={robot:poses[robot]} if robot in poses else {}
+    paths={robot:paths[robot]} if robot in paths else {}
+    image_dir=Path(output_dir)
+    image_dir.mkdir(parents=True,exist_ok=True)
+    image,pose_records=render_map_with_poses(map_data.data,map_data.geometry,poses,
+        scale=2,margin_cells=12)
+    map_file=image_dir/"final_merged_map.png"; write_rgb_png(map_file,image)
+    image,pose_records,path_records=render_map_with_paths(map_data.data,map_data.geometry,
+        poses,paths,scale=2,margin_cells=12)
+    paths_file=image_dir/"final_merged_map_with_paths.png"; write_rgb_png(paths_file,image)
+    known=np.asarray(map_data.data)>=0
+    owner=np.zeros(known.shape,dtype=np.uint8); owner[known]=1 if robot=="robot1" else 2
+    rgb=np.empty(known.shape+(3,),dtype=np.uint8); rgb[:]=OWNERSHIP_UNKNOWN_RGB
+    rgb[owner==1]=OWNERSHIP_ROBOT1_RGB; rgb[owner==2]=OWNERSHIP_ROBOT2_RGB
+    rgb=np.flipud(rgb); rgb=np.repeat(np.repeat(rgb,2,axis=0),2,axis=1)
+    ownership_file=image_dir/"exploration_ownership_map.png"; write_rgb_png(ownership_file,rgb)
+    files={name:{"available":True,"path":name,"size_bytes":(image_dir/name).stat().st_size}
+      for name in ("exploration_ownership_map.png","final_merged_map.png",
+                   "final_merged_map_with_paths.png")}
+    return {"status":"single_robot_only","frame":frame,
+      "source_definition":f"known map cells from {robot} only; no cross-robot overlap was calculated",
+      "files":files,"known_cells":int(np.count_nonzero(known))}
+
+def _paired_fused_map_images(artifact,output_dir,preflight):
+    package_root=WORKSPACE/"src/my_epuck_project"
+    if str(package_root) not in sys.path:sys.path.insert(0,str(package_root))
+    from my_epuck_project.occupancy_map_comparison import load_map
+    from my_epuck_project.cooperative_map_png_export import (
+        load_final_shared_poses,load_shared_map_paths,
+        render_exploration_ownership,render_map_with_poses,
+        render_map_with_paths,write_rgb_png)
+    observer=Path(artifact)/"observer"/"physical_pair"
+    map_path=observer/"forensic/maps/pair_shared_map_map_final.npz"
+    if not map_path.is_file():raise RuntimeError("paired fused-map snapshot is missing")
+    data=load_map(map_path)
+    poses=load_final_shared_poses(observer)
+    paths=load_shared_map_paths(observer)
+    if not poses.get("robot1") or not poses.get("robot2"):
+        raise RuntimeError("the common-frame map image lacks one robot pose stream")
+    image,_=render_map_with_poses(data.data,data.geometry,poses,scale=2,margin_cells=12)
+    output=Path(output_dir);output.mkdir(parents=True,exist_ok=True)
+    map_file=output/"final_merged_map.png";write_rgb_png(map_file,image)
+    image,_,_=render_map_with_paths(data.data,data.geometry,poses,paths,scale=2,margin_cells=12)
+    path_file=output/"final_merged_map_with_paths.png";write_rgb_png(path_file,image)
+
+    alignment=preflight.get("coordinate_alignment") or {}
+    robot2_to_shared=alignment.get("robot2_map_to_shared_map")
+    ownership_image=None
+    ownership_metadata={"available":False,
+      "reason":"accepted robot2/map to shared_map alignment is unavailable"}
+    if isinstance(robot2_to_shared,(list,tuple)) and len(robot2_to_shared)==3:
+      ownership_image,ownership_metadata=render_exploration_ownership(
+        observer,data,scale=2,map_to_shared_transforms={
+          "robot1":(0.0,0.0,0.0),"robot2":tuple(robot2_to_shared)})
+    files={
+      "exploration_ownership_map.png":{"available":False,
+        "reason":ownership_metadata.get("reason","ownership map unavailable")},
+      "final_merged_map.png":{"available":True,"path":map_file.name,"size_bytes":map_file.stat().st_size},
+      "final_merged_map_with_paths.png":{"available":True,"path":path_file.name,"size_bytes":path_file.stat().st_size}}
+    if ownership_image is not None:
+      ownership_file=output/"exploration_ownership_map.png"
+      write_rgb_png(ownership_file,ownership_image)
+      files["exploration_ownership_map.png"]={"available":True,
+        "path":ownership_file.name,"size_bytes":ownership_file.stat().st_size}
+    return {"status":"single_fused_shared_map","status_label":"accepted relative pose; Robot 1 fused map",
+      "handoff_occurred":True,"frame":"shared_map",
+      "source_definition":"Robot 1 source-aware /robot1/shared_map in robot1/map, aligned using the accepted robot1/map to robot2/map transform",
+      "path_frame":"shared_map reconstructed from recorded map-to-odom TF and accepted relative pose",
+      "coordinate_alignment":preflight.get("coordinate_alignment"),"files":files,
+      "ownership_map":ownership_metadata,
+      "known_cells":int((data.data>=0).sum())}
+
+def generate_offline_report(artifact,output_dir,solo_source=None,preflight=None):
+    reporter=_report_generator()
+    report=reporter.build_report(artifact)
+    if solo_source is not None:
+        map_outputs=_solo_map_images(solo_source,output_dir)
+    elif preflight and preflight.get("coordinate_alignment"):
+        map_outputs=_paired_fused_map_images(artifact,output_dir,preflight)
+        transform_counts={"robot1":0,"robot2":0}
+        transform_path=Path(artifact)/"observer/physical_pair/forensic/transforms.csv"
+        with transform_path.open(newline="",encoding="utf-8",errors="replace") as stream:
+            for row in csv.DictReader(stream):
+                for robot in transform_counts:
+                    if (row.get("target_frame")=="shared_map"
+                            and row.get("source_frame")==f"{robot}/odom"
+                            and str(row.get("available","")).lower()=="true"):
+                        transform_counts[robot]+=1
+        report["pair_alignment_validation"]={
+          "validated":True,"coordinate_alignment":preflight["coordinate_alignment"],
+          "common_frame_transform_count":sum(transform_counts.values()),
+          "robot_pose_streams":transform_counts,
+          "note":"Robot 1's fused shared map is the common display map; Robot 2 pose and overlay coordinates were transformed from its local map using the validated accepted relative transform."}
+        report.setdefault("maps_tf",{})["recorded_relative_pose_handoff"]={
+          "accepted":True,"source":preflight["coordinate_alignment"].get("relative_pose_source"),
+          "direction_resolution_basis":preflight["coordinate_alignment"].get("direction_resolution_basis"),
+          "direction_metadata_conflicts":preflight["coordinate_alignment"].get("direction_metadata_conflicts", []),
+          "common_map_source":"Robot 1 /robot1/shared_map fused OccupancyGrid",
+          "robot2_shared_map_topic_messages":0}
+    else:
+        map_outputs=reporter._render_offline_map_outputs(artifact,output_dir)
+    report["offline_map_outputs"]=map_outputs
+    output_dir=Path(output_dir)
+    (output_dir/"offline_report.json").write_text(
+        json.dumps(report,indent=2,sort_keys=True)+"\n",encoding="utf-8")
+    (output_dir/"offline_report.md").write_text(reporter._md(report),encoding="utf-8")
+    return map_outputs
+
+def self_test():
+    global estimate_occupancy_map_alignment
+    assert not pending_run_needs_wait({"run_id":"new","pending_finalization_run_id":"new"})
+    assert pending_run_needs_wait({"run_id":"old","pending_finalization_run_id":"new"})
+    assert not pending_run_needs_wait({"run_id":"old"})
+    assert active_run_blocks_selection({"active_run_id":"robot1_run"})
+    assert not active_run_blocks_selection({"run_id":"old"})
+    assert legacy_process_outcomes(
+        "process has finished cleanly [pid 1]", {"1"}, {"1"}) == {
+            "eligible":True,"clean_process_count":1,"shutdown_exit_process_count":0}
+    assert legacy_process_outcomes(
+        "signal_handler(SIGINT)\nprocess has died [pid 2, exit code -6, cmd test]",
+        {"1","2"},{"1"}) == {
+            "eligible":True,"clean_process_count":1,"shutdown_exit_process_count":1}
+    assert not legacy_process_outcomes(
+        "process has died [pid 2, exit code -6, cmd test]\nsignal_handler(SIGINT)",
+        {"1","2"},{"1"})["eligible"]
+    assert not legacy_process_outcomes(
+        "signal_handler(SIGINT)", {"1","2"},{"1"})["eligible"]
+    from robot_pair_map_gaps import summarize as summarize_map_gaps
+    gap=summarize_map_gaps(10.0,[15.0,30.0],35.0)
+    assert gap["gap_count"]==1 and abs(gap["total_gap_s"]-15.0)<1e-9
+    assert gap["current_gap_s"]==0.0
+    active=summarize_map_gaps(10.0,[15.0,30.0],40.0)
+    assert active["gap_count"]==2 and abs(active["current_gap_s"]-10.0)<1e-9
+    resumed=summarize_map_gaps(10.0,[15.0,30.0,34.0],36.0)
+    assert resumed["gap_count"]==1 and abs(resumed["total_gap_s"]-15.0)<1e-9
+    assert resumed["current_gap_s"]==0.0
+    repeated=summarize_map_gaps(10.0,[15.0,30.0,45.0,60.0],65.0)
+    assert repeated["gap_count"]==3 and abs(repeated["total_gap_s"]-45.0)<1e-9
+    assert repeated["current_gap_s"]==0.0
+    initial=summarize_map_gaps(10.0,[],20.0)
+    assert initial["gap_count"]==1 and initial["current_gap_s"]==10.0
+    first={"manifest":{"utc_start_time":"2026-10-01T10:00:00Z","elapsed_duration_s":120,
+      "experiment_condition":"robot1_custom_frontier_solo_v2","world_profile":"physical_robot1",
+      "launch_file":"robot1_custom_frontier_solo_v2_launch.py"}}
+    second={"manifest":{"utc_start_time":"2026-10-01T10:00:45Z","elapsed_duration_s":90,
+      "experiment_condition":"robot2_custom_frontier_solo_v2","world_profile":"physical_robot2",
+      "launch_file":"robot2_custom_frontier_solo_v2_launch.py"}}
+    assert pair_manifest_check(first,second)[0]
+    first["manifest"]["utc_start_time"]="2026-10-05T15:34:33.842053Z"
+    first["manifest"]["elapsed_duration_s"]=170.157947
+    second["manifest"]["utc_start_time"]="2026-10-05T15:34:38.021627Z"
+    second["manifest"]["elapsed_duration_s"]=142.978373
+    ok,reason=pair_manifest_check(first,second)
+    assert ok and "start difference 4.2s" in reason and "overlap 143.0s" in reason
+    second["manifest"]["utc_start_time"]="2026-10-01T10:08:00Z"
+    assert not pair_manifest_check(first,second)[0]
+    second["manifest"]["utc_start_time"]="2026-10-01T10:01:00Z"
+    second["manifest"]["experiment_condition"]="robot2_unrelated_run"
+    assert not pair_manifest_check(first,second)[0]
+    pose=(3.281007931675055,-1.8292239459293773,1.4983403836847788)
+    identity=_compose_se2(pose,_inverse_se2(pose))
+    assert math.hypot(identity[0],identity[1])<1e-9 and abs(identity[2])<1e-9
+    meta={"resolution":1.0,"origin":{"position":{"x":0.0,"y":0.0},
+      "orientation":{"z":0.0,"w":1.0}}}
+    a=(Path("a"),meta,np.zeros((2,2),dtype=np.int8))
+    b=(Path("b"),meta,np.array([[0,-1],[100,0]],dtype=np.int8))
+    merged,merged_meta=_compose_binary_maps(a,b,(0.0,0.0,0.0))
+    assert merged.tolist()==[[0,0],[100,0]]
+    unknown_a=(Path("ua"),meta,np.array([[0,0,100],[-1,-1,100],[0,-1,100]],dtype=np.int8))
+    unknown_b=(Path("ub"),meta,np.array([[0,-1,0],[-1,0,-1],[100,-1,100]],dtype=np.int8))
+    merged,_=_compose_binary_maps(unknown_a,unknown_b,(0.0,0.0,0.0))
+    assert merged.tolist()==[[0,0,100],[-1,0,100],[100,-1,100]]
+    assert "unknown iff both cells are unknown" in merged_meta["merge_policy"]
+    assert "peer unknown does not erase a known free" in merged_meta["unknown_policy"]
+    raw=(-0.5747163226512262, 2.40461999285903, 0.02174912059958212)
+    with tempfile.TemporaryDirectory(prefix="pair-video-handoff-test-") as temp:
+        sources={}
+        for robot,start,duration in (
+                ("robot1","2026-10-05T19:19:54Z",134),
+                ("robot2","2026-10-05T19:20:02Z",130)):
+            observer=Path(temp)/robot/"observer"/f"{robot}_run"
+            frontend=observer.parent/"frontend"
+            frontend.mkdir(parents=True)
+            hyp={"accepted":True,"status":"ACCEPTED",
+                "source_robot_id":"robot2","target_robot_id":"robot1",
+                "source_keyframe_id":"robot1-full-map-10",
+                "target_keyframe_id":"robot2-full-map-06",
+                "transform_se2":list(raw),"evidence_set_hash":"6a102f838d6401d7",
+                "accepted_ros_time_s":1791228089.22}
+            (frontend/f"{robot}_unknown_pose_frontend.json").write_text(
+                json.dumps({"accepted":True,"accepted_hypothesis":hyp}),encoding="utf-8")
+            if robot=="robot2":
+                (frontend/"robot2_initial_relative_pose.json").write_text(json.dumps({
+                    "record_type":"INITIAL_RELATIVE_POSE_ACCEPTED","status":"ACCEPTED",
+                    "evidence_set_hash":"6a102f838d6401d7",
+                    "source_map":{"frame_id":"robot1/map"},"target_map":{"frame_id":"robot2/map"},
+                    "source_to_target":{"translation_x":raw[0],"translation_y":raw[1],"yaw_rad":raw[2]}}),encoding="utf-8")
+            sources[robot]={"observer":observer,"manifest":{
+                "utc_start_time":start,"elapsed_duration_s":duration}}
+        base_epoch=utc(sources["robot1"]["manifest"]["utc_start_time"]).timestamp()
+        accepted_ros=1791228089.22
+        origins={"robot1":accepted_ros-20.0}
+        sources["robot1"]["record"]={"peer_map_receipt_epoch_s":[base_epoch+23.0,base_epoch+34.0]}
+        gap_dir=Path(temp)/"gap-sidecar"/"observer"
+        write_map_sharing_gaps(gap_dir,{"robot1":sources["robot1"]},base_epoch,origins)
+        gap_data=json.loads((gap_dir/"map_sharing_gaps.json").read_text())
+        assert abs(gap_data["robot1"]["handoff_s"]-20.0)<1e-6
+        assert gap_data["robot1"]["receipt_s"]==[23.0,34.0]
+        assert gap_data["robot2"]["receipt_s"] is None
+        alignment,error=_accepted_initial_relative_pose(sources)
+        assert alignment is not None,error
+        assert math.hypot(alignment["source_to_target"][0]-raw[0],
+                          alignment["source_to_target"][1]-raw[1])<1e-9
+        assert abs(_angle(alignment["source_to_target"][2]-raw[2]))<1e-9
+        assert alignment["recorded_direction"]==("robot2","robot1")
+        assert alignment["resolved_direction"]==("robot1","robot2")
+        assert "source_robot_id/target_robot_id" in alignment["direction_metadata_conflicts"]
+        second=Path(temp)/"robot2"/"observer"/"frontend"/"robot2_unknown_pose_frontend.json"
+        changed=json.loads(second.read_text());changed["accepted_hypothesis"]["evidence_set_hash"]="different"
+        second.write_text(json.dumps(changed),encoding="utf-8")
+        rejected,error=_accepted_initial_relative_pose(sources)
+        assert rejected is None and "different accepted frontend evidence sets" in error
+    with tempfile.TemporaryDirectory(prefix="pair-video-registration-input-test-") as temp:
+        ids={"robot1":"robot1-full-map-00000006-35bbadee48e6",
+             "robot2":"robot2-full-map-00000006-5d3545156f94"}
+        stamps={"robot1":1791282017799304008,
+                "robot2":1791282016944064140}
+        sources={}; maps={}
+        event={"event":"FULL_MAP_REGISTRATION_SUBMITTED",
+            "canonical_source_robot":"robot1","canonical_target_robot":"robot2",
+            "source_snapshot_id":ids["robot1"],"target_snapshot_id":ids["robot2"],
+            "source_timestamp_ns":stamps["robot1"],"target_timestamp_ns":stamps["robot2"]}
+        for robot in ("robot1","robot2"):
+            observer=Path(temp)/robot/"observer"/f"{robot}_run"
+            frontend=observer.parent/"frontend"; frontend.mkdir(parents=True)
+            hyp={"accepted":True,"status":"ACCEPTED",
+                "source_robot_id":"robot1","target_robot_id":"robot2",
+                "source_keyframe_id":ids["robot1"],"target_keyframe_id":ids["robot2"]}
+            (frontend/f"{robot}_unknown_pose_frontend.json").write_text(
+                json.dumps({"accepted":True,"accepted_hypothesis":hyp,
+                    "diagnostics":{"protocol_events":[event]}}),encoding="utf-8")
+            sources[robot]={"observer":observer}
+        meta={"frame_id":"robot1/map","header_stamp_s":stamps["robot1"]/1e9,
+            "resolution":0.05,"origin":{"position":{"x":0.0,"y":0.0},
+            "orientation":{"z":0.0,"w":1.0}}}
+        meta2=dict(meta,frame_id="robot2/map",header_stamp_s=stamps["robot2"]/1e9)
+        later1=dict(meta,header_stamp_s=1791282040.0)
+        later2=dict(meta2,header_stamp_s=1791282041.0)
+        maps={"robot1":[(Path("handoff-r1.npz"),later1,np.ones((2,2),dtype=np.int8)),
+                        (Path("registration-r1.npz"),meta,np.zeros((2,2),dtype=np.int8))],
+              "robot2":[(Path("handoff-r2.npz"),later2,np.ones((2,2),dtype=np.int8)),
+                        (Path("registration-r2.npz"),meta2,np.zeros((2,2),dtype=np.int8))]}
+        original=estimate_occupancy_map_alignment
+        estimate_occupancy_map_alignment=lambda *args: {
+            "status":"estimated","best_fit_source_to_target":[0.0,0.0,0.0],
+            "delta_source_to_target":[0.0,0.0,0.0]}
+        try:
+            fit=_map_only_fit(sources,maps,{},{
+                "resolved_direction":("robot2","robot1"),
+                "source_map":"robot1/map","target_map":"robot2/map",
+                "source_to_target":(0.0,0.0,0.0),"accepted_utc_s":1791282040.0})
+        finally:
+            estimate_occupancy_map_alignment=original
+        assert fit["status"]=="estimated"
+        assert fit["source_map_file"]=="registration-r1.npz"
+        assert fit["target_map_file"]=="registration-r2.npz"
+        assert fit["source_map_snapshot_id"]==ids["robot1"]
+        assert fit["source_map_expected_stamp_ns"]==stamps["robot1"]
+        assert abs(fit["source_map_stamp_ns"]-stamps["robot1"])<=5_000_000
+        assert fit["target_map_expected_stamp_ns"]==stamps["robot2"]
+        assert abs(fit["target_map_stamp_ns"]-stamps["robot2"])<=5_000_000
+        assert fit["map_fit_time_basis"]=="exact maps submitted to full-map registration"
+        unavailable=_map_only_fit(
+            sources,{robot:entries[:1] for robot,entries in maps.items()},{},{
+                "resolved_direction":("robot1","robot2"),
+                "source_to_target":(0.0,0.0,0.0),"accepted_utc_s":1791282040.0})
+        assert unavailable["status"]=="unavailable"
+        assert "exact registration-input map was not recorded" in unavailable["reason"]
+    print("self-test passed")
+
+def render(campaign,video,provenance,title,policy):
+    if not RENDERER.is_file(): raise RuntimeError(f"renderer missing: {RENDERER}")
+    if not FFMPEG_EXE.is_file() or not os.access(FFMPEG_EXE,os.X_OK):
+        raise RuntimeError(f"Windows ffmpeg/libx264 is unavailable: {FFMPEG_EXE}")
+    if not FFMPEG_WRAPPER.is_file() or not os.access(FFMPEG_WRAPPER,os.X_OK):
+        raise RuntimeError(f"WSL ffmpeg path wrapper is unavailable: {FFMPEG_WRAPPER}")
+    FFMPEG_TEMP.mkdir(parents=True,exist_ok=True)
+    FFMPEG_LINK_DIR.mkdir(parents=True,exist_ok=True)
+    link=FFMPEG_LINK_DIR/"ffmpeg"
+    if link.is_symlink() or link.is_file(): link.unlink()
+    link.symlink_to(FFMPEG_WRAPPER)
+    env=os.environ.copy()
+    env["ROBOT_PAIR_FFMPEG_EXE"]=str(FFMPEG_EXE)
+    env["TMPDIR"]=str(FFMPEG_TEMP)
+    env["PYTHONDONTWRITEBYTECODE"]="1"
+    env["PYTHONPATH"]=str(WORKSPACE/"src/my_epuck_project")
+    env["PATH"]=f"{FFMPEG_LINK_DIR}:{env.get('PATH','')}"
+    command=["python3","-B",str(RENDERER),"--campaign",str(campaign),
+      "--output",str(video),"--provenance-output",str(provenance),
+      "--width","1920","--height","1080","--fps","60","--speedup","10",
+      "--style","thesis","--workers","4","--title",title,"--policy",policy]
+    result=subprocess.run(command,env=env,check=False,capture_output=True,text=True)
+    if result.returncode:
+        log=video.with_suffix(".render.log")
+        log.write_text((result.stdout or "")+"\n"+(result.stderr or ""),encoding="utf-8")
+        raise RuntimeError(f"video rendering failed; details saved in {log}")
+    if not video.is_file() or video.stat().st_size==0: raise RuntimeError("no video was produced")
+
+def annotate_pair_video_provenance(path,alignment):
+    if not alignment:return
+    path=Path(path)
+    record=json.loads(path.read_text(encoding="utf-8"))
+    geometry=record.setdefault("geometry_validation",{})
+    geometry["coordinate_source"]=(
+        "Robot 1 odometry transformed with recorded robot1/map->robot1/odom TF; "
+        "Robot 2 odometry transformed with recorded robot2/map->robot2/odom TF "
+        "composed with the accepted initial relative pose.")
+    geometry["transform_convention"]=(
+        "Robot 1: T_robot1_map_robot1_odom. Robot 2: "
+        "inverse(T_robot2_map_robot1_map) composed with T_robot2_map_robot2_odom. "
+        "robot1/map is the canonical map frame aliased as shared_map.")
+    overlay=geometry.setdefault("overlay_capability",{})
+    overlay["frame_id_note"]=(
+        "Robot 2 path, candidate, and frontier coordinates were transformed from "
+        "robot2/map using the accepted relative pose; Robot 1 coordinates remain in robot1/map.")
+    record["coordinate_alignment"]=alignment
+    path.write_text(json.dumps(record,indent=2,sort_keys=True)+"\n",encoding="utf-8")
+
+def main():
+    if sys.argv[1:]==["--self-test"]:
+        self_test(); return 0
+    if sys.argv[1:]:
+        print("Usage: ~/robot_pair_video [--self-test]",file=sys.stderr); return 2
+    stamp=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    work=RESULTS/stamp; work.mkdir(parents=True,exist_ok=False)
+    print("Checking Robot 1 and Robot 2 for their latest saved runs...")
+    sources,offline={},{}
+    for robot in ("robot1","robot2"):
+        record,error=discover(robot)
+        if record is None:
+            if error.startswith(("finalization wait timed out:", "active run:")):
+                print(f"ERROR: {error}",file=sys.stderr)
+                return 2
+            offline[robot]=error
+            print(f"{robot.title()} is unavailable; continuing without it.")
+            continue
+        if record.get("artifact_recovery_status"):
+            print(f"Selected recovered partial run for {robot.title()}: {record['run_id']} "
+                  f"({record['artifact_recovery_status']}; clean shutdown not claimed).")
+        else:
+            print(f"Selected newest eligible finalized run for {robot.title()}: {record['run_id']}.")
+        if record.get("cleanup_status_inferred"):
+            clean=record.get("clean_process_count",0)
+            shutdown=record.get("shutdown_exit_process_count",0)
+            print(f"Legacy cleanup metadata was absent; rosbag stopped and all {clean+shutdown} ROS process exits were accounted for ({clean} clean, {shutdown} during shutdown).")
+        if record.get("artifact_schema") == "raw_rosbag":
+            print(f"No observer export for {robot.title()}; converting its saved rosbag offline...")
+            start=utc(record["manifest"].get("utc_start_time"))
+            if start is None:
+                print(f"ERROR: {robot.title()} raw artifact has no valid start timestamp.",file=sys.stderr)
+                return 2
+            campaign=work/"downloaded"/robot
+            try:
+                sources[robot]=rosbag_export.export_remote_rosbag(
+                    robot,record["run_id"],record["artifact_path"],
+                    start.timestamp(),campaign,ssh_options=SSH_OPTIONS,
+                    setup_bash=record.get("interface_setup_bash",""))
+                sources[robot]["record"]=record
+                if record.get("frontend_path"):
+                    try:
+                        fetched=scp_dir(robot,record["frontend_path"],campaign/"frontend_fetch")
+                        dest=sources[robot]["observer"].parent/"frontend"
+                        dest.mkdir(parents=True,exist_ok=True)
+                        for item in fetched.rglob("*"):
+                            if item.is_file():
+                                target=dest/item.relative_to(fetched)
+                                target.parent.mkdir(parents=True,exist_ok=True)
+                                shutil.copy2(item,target)
+                    except (RuntimeError,OSError) as exc:
+                        print(f"WARN: {robot} handoff timing unavailable: {exc}")
+                print(f"Decoded the bag on the Pi and streamed the compact observer export to WSL.")
+            except (OSError,RuntimeError,subprocess.TimeoutExpired,ValueError) as exc:
+                print(f"ERROR: newest {robot.title()} artifact could not be converted: {exc}",file=sys.stderr)
+                return 2
+            continue
+        if not record.get("renderable", True):
+            print(f"ERROR: newest {robot.title()} artifact {record['run_id']} has no observer time-series; "
+                  "refusing to render an older run.",file=sys.stderr)
+            return 2
+        try: sources[robot]=download(record,work)
+        except (OSError,RuntimeError,subprocess.TimeoutExpired) as exc:
+            offline[robot]=str(exc); print(f"Could not fetch {robot.title()}; continuing without it.")
+    if not sources:
+        print("ERROR: no downloadable finalized robot artifacts",file=sys.stderr); return 2
+
+    mode="solo"; reason=""; selected=None; campaign=None
+    if set(sources)=={"robot1","robot2"}:
+        can_pair,reason=pair_manifest_check(sources["robot1"],sources["robot2"])
+        if can_pair:
+            can_pair,detail,preflight=pair_preflight(sources); reason=detail
+            if can_pair:
+                try: campaign=build_paired_campaign(work,sources,preflight,stamp); mode="paired"
+                except (OSError,RuntimeError,ValueError,KeyError) as exc:
+                    can_pair=False; reason=f"paired assembly failed: {exc}"
+        if not can_pair:
+            selected=max(sources.values(),key=lambda x:utc(x["manifest"]["utc_start_time"]))
+            reason=f"runs do not form a safe pair; rendering only newest artifact: {reason}"
+            print(f"The two runs do not form a safe pair ({reason}), so rendering only the newer run.")
+        else:
+            print("The runs match; rendering both robots together.")
+    else:
+        selected=next(iter(sources.values()))
+        missing="robot1" if selected["robot"]=="robot2" else "robot2"
+        reason=f"{missing} unavailable/no finalized artifact; rendering {selected['robot']} solo"
+        print(f"Rendering {selected['robot'].title()} only.")
+    if mode=="solo":
+        campaign=selected["campaign"]
+        base_epoch=utc(selected["manifest"]["utc_start_time"]).timestamp()
+        write_map_sharing_gaps(selected["observer"],{selected["robot"]:selected},base_epoch)
+    else:
+        write_map_sharing_gaps(campaign/"observer"/"physical_pair",sources,
+                               preflight["base_epoch"],preflight["origins"])
+
+    render_dir=WINDOWS_TEMP/"robot_pair_video_outputs"/stamp
+    render_dir.mkdir(parents=True,exist_ok=True)
+    if mode=="paired":
+        name=f"robot1_robot2_physical_{stamp}.mp4"
+        title="DCL-SLAM"; policy="Cost only"
+    else:
+        name=f"{selected['robot']}_physical_{selected['run_id']}.mp4"
+        title="DCL-SLAM"; policy="Cost only"
+    video=render_dir/name; provenance=render_dir/f"{video.stem}.provenance.json"
+    print("Rendering the video now...")
+    render(campaign,video,provenance,title,policy)
+    if mode=="paired" and preflight.get("coordinate_alignment"):
+        annotate_pair_video_provenance(provenance,preflight["coordinate_alignment"])
+
+    desktop_dir=DESKTOP/f"robot_pair_{stamp}"
+    desktop_dir.mkdir(parents=True,exist_ok=False)
+    shutil.copy2(video,desktop_dir/video.name)
+    shutil.copy2(provenance,desktop_dir/provenance.name)
+    chosen={
+      robot:{"run_id":source["run_id"],"hostname":source["manifest"].get("hostname"),
+        "utc_start_time":source["manifest"].get("utc_start_time"),
+        "duration_s":source["manifest"].get("elapsed_duration_s"),
+        "artifact_path_on_robot":source["record"].get("artifact_path"),
+        "source_mode":source.get("source_mode","observer_export")}
+      for robot,source in sources.items() if mode=="paired" or source is selected
+    }
+    report_artifact=campaign if mode=="paired" else selected["campaign"]
+    map_outputs=generate_offline_report(
+        report_artifact,desktop_dir,solo_source=selected if mode=="solo" else None,
+        preflight=preflight if mode=="paired" else None)
+    selection={"schema_version":1,"render_mode":mode,"decision":reason,
+      "coordinate_alignment":preflight.get("coordinate_alignment") if mode=="paired" else None,
+      "selected_runs":chosen,"ignored_robots":offline,"fps":60,"speedup":10,
+      "workers":4,"video":video.name,"video_provenance":provenance.name,
+      "offline_report":["offline_report.json","offline_report.md"],
+      "map_images":{name:bool(value.get("available"))
+        for name,value in map_outputs.get("files",{}).items()}}
+    (desktop_dir/"source_selection.json").write_text(json.dumps(selection,indent=2),encoding="utf-8")
+    print(f"Video and run report saved: {desktop_dir}")
+    available=sum(bool(value.get("available")) for value in map_outputs.get("files",{}).values())
+    print(f"Map images ready: {available}/3")
+    # WSL paths passed directly to Explorer can be interpreted as a switch or
+    # silently open Documents. Convert to a native Windows path first.
+    try:
+        win_dir=subprocess.run(["wslpath","-w",str(desktop_dir)],capture_output=True,
+          text=True,check=True).stdout.strip()
+        subprocess.Popen(["explorer.exe",win_dir],stdin=subprocess.DEVNULL,
+          stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        print(f"Opened output folder: {win_dir}")
+    except (OSError,subprocess.CalledProcessError):
+        print(f"Folder is ready: {desktop_dir}")
+    return 0
+
+if __name__=="__main__":
+    try: raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("Interrupted; downloaded artifacts are retained under WSL results.",file=sys.stderr)
+        raise SystemExit(130)
+    except Exception as exc:
+        print(f"ERROR: {exc}",file=sys.stderr)
+        raise SystemExit(1)

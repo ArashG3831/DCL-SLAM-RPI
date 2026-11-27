@@ -1,0 +1,5 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.so.1 binary
+WSL/helpers/robot* text eol=lf

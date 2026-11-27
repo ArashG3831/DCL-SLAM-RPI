@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+set -Ee -o pipefail
+
+# Install this file in WSL as ~/robot2_visual. It starts the current custom
+# frontier Robot 2 launch remotely, using minimal_frontier_allocator, bridges
+# only read-only /robot2 visualization/reporter topics,
+# and optionally runs a live reporter plus RViz locally. Closing RViz or pressing Ctrl+C
+# does not stop Robot 2.
+
+PI=robot2
+PI_HOST=172.21.192.132
+REMOTE_RUN="/home/robot1/robot2_custom_frontier_visual_run.sh"
+REMOTE_RVIZ="/home/robot1/robot2_resilient.rviz"
+BRIDGE="${ROBOT2_ZENOH_BRIDGE:-$HOME/.local/zenoh-bridge-ros2dds/1.10.0/zenoh-bridge-ros2dds}"
+LIVE_REPORTER="${ROBOT2_LIVE_REPORTER:-/home/arash/robot_live_reporter.py}"
+PHONE_VIEW_PORT="${ROBOT2_PHONE_VIEW_PORT:-8088}"
+PHONE_REPORT_URL="${ROBOT2_PHONE_REPORT_URL:-http://${PI_HOST}:${PHONE_VIEW_PORT}/api/reporter}"
+RVIZ_GPU_ADAPTER="${ROBOT2_RVIZ_GPU_ADAPTER:-NVIDIA GeForce RTX 3060 Laptop GPU}"
+RVIZ_ENABLED="${ROBOT2_RVIZ_ENABLED:-false}"
+REMOTE_DISPATCH_ENABLED="${ROBOT2_CUSTOM_DISPATCH_ENABLED:-true}"
+REMOTE_UNKNOWN_POSE_VALIDATION_ENABLED="${ROBOT2_UNKNOWN_POSE_VALIDATION_ENABLED:-true}"
+RUN_START_EPOCH="$(date +%s.%N)"
+REMOTE_LOG="/tmp/robot2_custom_frontier_visual_ssh.log"
+LOCAL_CFG="$(mktemp "${TMPDIR:-/tmp}/robot2_custom_frontier_zenoh.XXXXXX.json5")"
+LOCAL_RVIZ="$(mktemp "${TMPDIR:-/tmp}/robot2_custom_frontier_rviz.XXXXXX.rviz")"
+LOCAL_BRIDGE_PID=""
+LIVE_REPORTER_PID=""
+REMOTE_RUNNER_PID=""
+REMOTE_STARTUP_COMPLETE=0
+
+case "$REMOTE_DISPATCH_ENABLED" in
+  true|false) ;;
+  *)
+    echo "ERROR: ROBOT2_CUSTOM_DISPATCH_ENABLED must be true or false." >&2
+    exit 2
+    ;;
+esac
+case "$REMOTE_UNKNOWN_POSE_VALIDATION_ENABLED" in
+  true|false) ;;
+  *)
+    echo "ERROR: ROBOT2_UNKNOWN_POSE_VALIDATION_ENABLED must be true or false." >&2
+    exit 2
+    ;;
+esac
+case "$RVIZ_ENABLED" in
+  true|false) ;;
+  *)
+    echo "ERROR: ROBOT2_RVIZ_ENABLED must be true or false." >&2
+    exit 2
+    ;;
+esac
+
+cleanup_local() {
+  if [ -n "$LIVE_REPORTER_PID" ] && kill -0 "$LIVE_REPORTER_PID" 2>/dev/null; then
+    kill -INT "$LIVE_REPORTER_PID" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      kill -0 "$LIVE_REPORTER_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -TERM "$LIVE_REPORTER_PID" 2>/dev/null || true
+  fi
+  if [ -n "$LOCAL_BRIDGE_PID" ] && kill -0 "$LOCAL_BRIDGE_PID" 2>/dev/null; then
+    kill -INT "$LOCAL_BRIDGE_PID" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      kill -0 "$LOCAL_BRIDGE_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -TERM "$LOCAL_BRIDGE_PID" 2>/dev/null || true
+  fi
+  if [ "$REMOTE_STARTUP_COMPLETE" -eq 0 ] &&
+     [[ "$REMOTE_RUNNER_PID" =~ ^[0-9]+$ ]]; then
+    timeout 75s ssh -o BatchMode=yes -o ConnectTimeout=2 \
+      "$PI" bash /home/robot1/robot2_custom_frontier_visual_stop.sh \
+      >/dev/null 2>&1 || true
+  fi
+  rm -f "$LOCAL_CFG" "$LOCAL_RVIZ"
+}
+trap cleanup_local INT TERM EXIT
+
+REMOTE_RUNNER_INFO="$(ssh -o BatchMode=yes "$PI" \
+  "if [ ! -x '$REMOTE_RUN' ]; then echo 'missing custom-frontier runner: $REMOTE_RUN' >&2; exit 2; fi; nohup env ROBOT2_MAX_RUNTIME_S=1800 ROBOT2_PHONE_VIEW_PORT='$PHONE_VIEW_PORT' ROBOT2_CUSTOM_DISPATCH_ENABLED='$REMOTE_DISPATCH_ENABLED' ROBOT2_UNKNOWN_POSE_VALIDATION_ENABLED='$REMOTE_UNKNOWN_POSE_VALIDATION_ENABLED' '$REMOTE_RUN' >'$REMOTE_LOG' 2>&1 < /dev/null & echo remote_runner=\$!")"
+printf '%s\n' "$REMOTE_RUNNER_INFO"
+REMOTE_RUNNER_PID="${REMOTE_RUNNER_INFO#remote_runner=}"
+if [[ ! "$REMOTE_RUNNER_PID" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: could not parse the remote runner PID." >&2
+  exit 2
+fi
+scp -q "$PI:/home/robot1/.local/zenoh-bridge-ros2dds/robot2_custom_frontier_rviz_readonly.json5" "$LOCAL_CFG"
+# The Pi profile is publisher-only by design.  This WSL bridge is a separate
+# read-only observer and must be allowed to create local ROS subscriptions for
+# RViz.  Modify only the temporary WSL copy; never alter the Pi profile.
+python3 - "$LOCAL_CFG" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+
+if "subscribers: []" not in text:
+    raise SystemExit("ERROR: expected publisher-only Pi Zenoh profile")
+
+# WSL shares one ROS domain between both robot observers. Keep this bridge
+# subscriber-only so imported peer topics cannot be relayed back into Zenoh.
+pub_start = text.find("        publishers: [\n")
+pub_end = text.find("        ],", pub_start)
+if pub_start < 0 or pub_end < 0:
+    raise SystemExit("ERROR: could not locate Robot 2 publisher allow-list")
+text = text[:pub_start] + "        publishers: []," + text[pub_end + len("        ],"):]
+
+topics = [
+    "/robot2/map",
+    "/robot2/shared_map",
+    "/robot2/map_updates",
+    "/robot2/scan",
+    "/robot2/odom",
+    "/tf",
+    "/tf_static",
+    "/robot2/global_costmap/costmap",
+    "/robot2/global_costmap/costmap_updates",
+    "/robot2/local_costmap/costmap",
+    "/robot2/local_costmap/costmap_updates",
+    "/robot2/plan",
+    "/robot2/received_global_plan",
+    "/robot2/active_follow_path",
+    "/robot2/frontier_candidates",
+    "/robot2/frontier_candidate_markers",
+    "/robot2/local_frontier_candidate_markers",
+    "/robot2/task_snapshot",
+    "/robot2/task_bids",
+    "/robot2/distributed_status",
+    "/robot2/distributed_event",
+    "/robot2/exploration_failure",
+    "/robot2/navigate_to_pose/_action/status",
+    "/robot2/compute_path_to_pose/_action/status",
+    "/robot2/follow_path/_action/status",
+    "/cslam/relative_pose/hypotheses",
+    "/rosout",
+]
+subscriber_block = "        subscribers: [\n" + "".join(
+    f'          "^{topic}$",\n' for topic in topics
+) + "        ],"
+text = text.replace("        subscribers: [],", subscriber_block, 1)
+
+# Robot clocks are not guaranteed to be synchronized in the NAT topology.
+# Preserve ROS message timestamps exactly instead of adding Zenoh timestamps.
+if "timestamping:" not in text:
+    text = text.replace(
+        "{\n  plugins: {\n",
+        "{\n  timestamping: { enabled: false },\n  plugins: {\n",
+        1,
+    )
+# The WSL bridge must use the modern discovery-range setting.  Do not let an
+# older copied profile re-enable the deprecated localhost-only override.
+text = text.replace("ros_localhost_only: true", "ros_localhost_only: false")
+path.write_text(text)
+PY
+if [ "$RVIZ_ENABLED" = "true" ]; then
+  if [ -f "$HOME/robot2_all.rviz" ]; then
+    # Preserve the user's established 3-D visual layout and adapt only the
+    # old root-scoped physical topics/frames to the custom /robot2 graph.
+    cp "$HOME/robot2_all.rviz" "$LOCAL_RVIZ"
+    sed -i \
+      -e 's/Value: map$/Value: \/robot2\/map/' \
+      -e 's/Value: map_updates$/Value: \/robot2\/map_updates/' \
+      -e 's#Value: /odom$#Value: /robot2/odom#' \
+      -e 's#Value: /received_global_plan$#Value: /robot2/received_global_plan#' \
+      -e 's#Value: /active_follow_path$#Value: /robot2/active_follow_path#' \
+      -e 's#Value: /plan$#Value: /robot2/plan#' \
+      -e 's#Value: /global_costmap/costmap$#Value: /robot2/global_costmap/costmap#' \
+      -e 's#Value: /global_costmap/costmap_updates$#Value: /robot2/global_costmap/costmap_updates#' \
+      -e 's#Value: /local_costmap/costmap$#Value: /robot2/local_costmap/costmap#' \
+      -e 's#Value: /local_costmap/costmap_updates$#Value: /robot2/local_costmap/costmap_updates#' \
+      -e 's/^    Fixed Frame: map$/    Fixed Frame: robot2\/map/' \
+      "$LOCAL_RVIZ"
+  else
+    scp -q "$PI:$REMOTE_RVIZ" "$LOCAL_RVIZ"
+  fi
+fi
+
+source /opt/ros/jazzy/setup.bash
+CANONICAL_WORKSPACE="/home/arash/webots_peer_lifecycle_validation_20260912_clean_20260915"
+if [ -f "$CANONICAL_WORKSPACE/install_canonical_thesis_20260907_symlink/setup.bash" ]; then
+  source "$CANONICAL_WORKSPACE/install_canonical_thesis_20260907_symlink/setup.bash"
+fi
+PHYSICAL_INTERFACES_INSTALL="${ROBOT_PHYSICAL_INTERFACES_INSTALL:-$HOME/robot_physical_interfaces_compat/install_isolated}"
+if [ ! -f "$PHYSICAL_INTERFACES_INSTALL/setup.bash" ]; then
+  echo "ERROR: Pi-compatible ROS message overlay not found: $PHYSICAL_INTERFACES_INSTALL" >&2
+  exit 2
+fi
+source "$PHYSICAL_INTERFACES_INSTALL/setup.bash"
+export ROS_DOMAIN_ID=0
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+unset ROS_LOCALHOST_ONLY
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+export CYCLONEDDS_URI="file://$HOME/.cyclonedds_robot2_loopback.xml"
+export RCUTILS_LOGGING_SEVERITY=ERROR
+
+if [ ! -f "$HOME/.cyclonedds_robot2_loopback.xml" ]; then
+  echo "ERROR: WSL CycloneDDS loopback profile not found: $HOME/.cyclonedds_robot2_loopback.xml" >&2
+  exit 2
+fi
+
+if [ ! -x "$BRIDGE" ]; then
+  echo "ERROR: WSL Zenoh bridge not found: $BRIDGE" >&2
+  exit 2
+fi
+
+# The remote runner starts hardware and its Zenoh router asynchronously.  Do
+# not race that startup with the local client, but also do not wait for ROS
+# topic discovery or a map sample.  RViz must be present while routes appear.
+PI_ZENOH_READY=0
+for _ in $(seq 1 120); do
+  if timeout 1 bash -c ': >/dev/tcp/$1/7447' _ "$PI_HOST" 2>/dev/null; then
+    PI_ZENOH_READY=1
+    break
+  fi
+  sleep 0.25
+done
+if [ "$PI_ZENOH_READY" -ne 1 ]; then
+  echo "ERROR: Pi Zenoh router did not open tcp/$PI_HOST:7447." >&2
+  echo "The remote runner was started, but the WSL bridge was not started." >&2
+  exit 2
+fi
+
+# An old unmanaged Pi bridge can keep :7447 open after a runner has failed.
+# Confirm that the runner started by this invocation still exists before
+# treating that port as belonging to the new run.
+if ! ssh -o BatchMode=yes "$PI" \
+  "kill -0 '$REMOTE_RUNNER_PID' 2>/dev/null"; then
+  echo "ERROR: the remote Robot 2 runner exited before the new run became ready." >&2
+  ssh -o BatchMode=yes "$PI" \
+    "sed -n '1,160p' '$REMOTE_LOG'" >&2 || true
+  exit 2
+fi
+
+# The Pi bridge is the Zenoh router at :7447. WSL must connect as a client;
+# omitting the positional mode makes zenoh-bridge-ros2dds default to router.
+setsid "$BRIDGE" client -c "$LOCAL_CFG" -e tcp/$PI_HOST:7447 \
+  --ros-automatic-discovery-range LOCALHOST \
+  --no-multicast-scouting \
+  > "${TMPDIR:-/tmp}/robot2_custom_frontier_wsl_zenoh.log" 2>&1 < /dev/null &
+LOCAL_BRIDGE_PID=$!
+
+sleep 2
+if ! kill -0 "$LOCAL_BRIDGE_PID" 2>/dev/null; then
+  echo "ERROR: WSL Zenoh bridge exited before RViz startup." >&2
+  sed -n '1,120p' "${TMPDIR:-/tmp}/robot2_custom_frontier_wsl_zenoh.log" >&2 || true
+  exit 2
+fi
+
+REMOTE_STARTUP_COMPLETE=1
+
+if [ -n "$LIVE_REPORTER" ]; then
+  if [ ! -f "$LIVE_REPORTER" ]; then
+    echo "ERROR: requested WSL live reporter not found: $LIVE_REPORTER" >&2
+    exit 2
+  fi
+  PYTHONDONTWRITEBYTECODE=1 python3 -B -u "$LIVE_REPORTER" \
+    --robot robot2 --start-epoch "$RUN_START_EPOCH" --phone-url "$PHONE_REPORT_URL,http://127.0.0.1:8090/api/reporter/robot2" &
+  LIVE_REPORTER_PID=$!
+  sleep 1
+  if ! kill -0 "$LIVE_REPORTER_PID" 2>/dev/null; then
+    echo "ERROR: WSL live reporter exited during startup." >&2
+    exit 2
+  fi
+fi
+
+echo "Robot 2 custom-frontier run remains remote after the viewer closes."
+echo "Pair dashboard: http://localhost:8090 (start with ~/robot_pair_view)"
+echo "Use ~/robot2_stop for the explicit remote stop."
+if [ "$RVIZ_ENABLED" = "true" ]; then
+  env LIBGL_ALWAYS_SOFTWARE=0 \
+    GALLIUM_DRIVER=d3d12 \
+    MESA_D3D12_DEFAULT_ADAPTER_NAME="$RVIZ_GPU_ADAPTER" \
+    rviz2 -d "$LOCAL_RVIZ" >/dev/null 2>&1
+else
+  echo "RViz disabled (ROBOT2_RVIZ_ENABLED=false); WSL bridge and live reporter remain active."
+  wait "$LIVE_REPORTER_PID"
+fi

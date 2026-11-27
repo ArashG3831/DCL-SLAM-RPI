@@ -1,0 +1,2 @@
+source_archive_sha256=aa39de6b1c82f13cc6abb2b0adf7e5cad90923b051eb82d951f265665e26fd66
+source_version=lg-gpio 0.2.2-1~rpt1+trixie
